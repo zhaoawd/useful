@@ -221,7 +221,11 @@ run_cycle() {
   echo "timeout: ${TIMEOUT_CMD:-zsh fallback}"
 
   run_ping "claude" "claude (haiku)" claude -p "hi" --model haiku --max-turns 1
-  run_ping "codex" "codex (gpt-5.4, low effort)" codex exec -m gpt-5.4 \
+  # Use a stripped-down CODEX_HOME (no plugins/MCP) so the ping carries only the
+  # base prompt (~1-2k tokens) instead of ~12k tokens of plugin tool schemas.
+  # auth.json there is symlinked to ~/.codex/auth.json so tokens stay in sync.
+  run_ping "codex" "codex (gpt-5.4, low effort)" \
+    env CODEX_HOME="$HOME/.codex-keepalive" codex exec -m gpt-5.4 \
     -c model_reasoning_effort=low --skip-git-repo-check "hi"
 
   echo "=== $(ts) keepalive done ==="

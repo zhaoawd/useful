@@ -8,6 +8,21 @@ NODE_BIN="$(command -v node)"
 
 mkdir -p "$HOME/Library/LaunchAgents" "$APP_DIR/logs"
 
+# launchd agents start with a minimal environment that does NOT include the
+# shell's proxy variables. In geo-restricted regions the Anthropic API rejects
+# direct (un-proxied) requests with "403 Request not allowed", so any claude/
+# codex task the daemon spawns fails even though `claude auth status` passes.
+# Capture the current shell's proxy settings (like PATH below) so spawned tasks
+# inherit them. Only emit keys that are actually set to avoid clobbering a
+# direct-capable setup with empty values.
+PROXY_ENV=""
+for var in http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY; do
+  val="${(P)var:-}"
+  [[ -n "$val" ]] && PROXY_ENV+="    <key>$var</key>
+    <string>$val</string>
+"
+done
+
 cat > "$PLIST" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
@@ -29,7 +44,7 @@ cat > "$PLIST" <<PLIST
     <string>4321</string>
     <key>PATH</key>
     <string>$PATH</string>
-  </dict>
+$PROXY_ENV  </dict>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>

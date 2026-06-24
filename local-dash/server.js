@@ -350,6 +350,25 @@ function inferExecutor(command) {
   return "custom";
 }
 
+// The previous default auth check, `claude auth status`, only reads local
+// credentials — it passes even when the actual inference endpoint rejects the
+// request (e.g. "403 Request not allowed" when a launchd daemon spawns the task
+// without the shell's proxy vars). Worse, `claude --print` exits 0 on that 403,
+// so checking the exit code alone is not enough. A real auth check must make a
+// minimal round-trip and confirm the model actually answered, so we have it echo
+// a sentinel and grep for it: no sentinel in the output -> non-zero exit -> the
+// task is skipped cleanly instead of running and dying.
+const LEGACY_AUTH_CHECK = "claude auth status";
+const AUTH_SENTINEL = "AUTH_OK_4f3c";
+function defaultAuthCheck(executor) {
+  if (executor === "claude")
+    return `claude --print 'Reply with exactly: ${AUTH_SENTINEL}' </dev/null 2>&1 | grep -q ${AUTH_SENTINEL}`;
+  if (executor === "codex")
+    return `codex exec 'Reply with exactly: ${AUTH_SENTINEL}' </dev/null 2>&1 | grep -q ${AUTH_SENTINEL}`;
+  // Unknown executor: keep the conservative local check rather than guess a CLI.
+  return LEGACY_AUTH_CHECK;
+}
+
 const MIME_EXT = {
   "image/png": ".png",
   "image/jpeg": ".jpg",
@@ -399,6 +418,8 @@ function normalizeTask(input, existing = {}) {
       existing.commandTemplate ||
       'claude --print "$TASK_PROMPT" --permission-mode auto'
   ).trim();
+  const executor =
+    String(input.executor || existing.executor || inferExecutor(commandTemplate)).trim() || "claude";
   return {
     ...existing,
     id: existing.id || input.id || id(),
@@ -406,14 +427,20 @@ function normalizeTask(input, existing = {}) {
     projectId: input.projectId ?? existing.projectId ?? "",
     cwd: String(input.cwd || existing.cwd || process.cwd()).trim(),
     prompt: String(input.prompt || existing.prompt || "").trim(),
-    executor:
-      String(input.executor || existing.executor || inferExecutor(commandTemplate)).trim() || "claude",
+    executor,
     images: (Array.isArray(input.images) ? input.images : existing.images || [])
       .filter((img) => img && img.file)
       .map((img) => ({ name: String(img.name || path.basename(img.file)), file: String(img.file) })),
     commandTemplate,
     authCheckEnabled: Boolean(input.authCheckEnabled ?? existing.authCheckEnabled ?? true),
-    authCheckCommand: String(input.authCheckCommand || existing.authCheckCommand || "claude auth status").trim(),
+    authCheckCommand: String(
+      input.authCheckCommand ||
+        // Upgrade tasks still carrying the old local-only default; respect any
+        // command the user customized themselves.
+        (existing.authCheckCommand && existing.authCheckCommand !== LEGACY_AUTH_CHECK
+          ? existing.authCheckCommand
+          : defaultAuthCheck(executor))
+    ).trim(),
     authLoginCommand: String(input.authLoginCommand || existing.authLoginCommand || "claude").trim(),
     authTimeoutSeconds: Number(input.authTimeoutSeconds || existing.authTimeoutSeconds || 300),
     enabled: Boolean(input.enabled ?? existing.enabled ?? true),
@@ -704,8 +731,30 @@ async function schedulerTick() {
   }
 }
 
-setInterval(() => schedulerTick().catch(console.error), 15_000).unref();
-schedulerTick().catch(console.error);
+// One-time upgrade of any task still persisting the old local-only auth check,
+// so the scheduler (which reads raw tasks from disk) uses the hardened check.
+async function migrateAuthChecks() {
+  const tasks = await loadTasks();
+  let changed = false;
+  const upgraded = tasks.map((task) => {
+    if (task.authCheckEnabled !== false && task.authCheckCommand === LEGACY_AUTH_CHECK) {
+      changed = true;
+      return { ...task, authCheckCommand: defaultAuthCheck(task.executor || inferExecutor(task.commandTemplate)) };
+    }
+    return task;
+  });
+  if (changed) {
+    await saveTasks(upgraded);
+    console.log(`Migrated ${upgraded.filter((t, i) => t !== tasks[i]).length} task(s) to the hardened auth check`);
+  }
+}
+
+migrateAuthChecks()
+  .catch(console.error)
+  .finally(() => {
+    setInterval(() => schedulerTick().catch(console.error), 15_000).unref();
+    schedulerTick().catch(console.error);
+  });
 
 async function readJson(req) {
   const chunks = [];
