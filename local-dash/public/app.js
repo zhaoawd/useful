@@ -50,7 +50,7 @@ const STATUS = {
 const EXECUTORS = {
   claude:{ label:'Claude Code', command:'claude --print "$TASK_PROMPT" --permission-mode auto',
     authCheckEnabled:true, authCheck:'claude auth status', authLogin:'claude' },
-  codex:{ label:'Codex', command:'codex exec --full-auto "$TASK_PROMPT"',
+  codex:{ label:'Codex', command:'codex exec --sandbox workspace-write -c approval_policy=\'never\' "$TASK_PROMPT"',
     authCheckEnabled:true, authCheck:'codex login status', authLogin:'codex login' },
   custom:{ label:'自定义命令' }
 };

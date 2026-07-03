@@ -360,6 +360,8 @@ function inferExecutor(command) {
 // task is skipped cleanly instead of running and dying.
 const LEGACY_AUTH_CHECK = "claude auth status";
 const AUTH_SENTINEL = "AUTH_OK_4f3c";
+const LEGACY_CODEX_COMMAND = 'codex exec --full-auto "$TASK_PROMPT"';
+const DEFAULT_CODEX_COMMAND = 'codex exec --sandbox workspace-write -c approval_policy=\'never\' "$TASK_PROMPT"';
 function defaultAuthCheck(executor) {
   if (executor === "claude")
     return `claude --print 'Reply with exactly: ${AUTH_SENTINEL}' </dev/null 2>&1 | grep -q ${AUTH_SENTINEL}`;
@@ -418,8 +420,10 @@ function normalizeTask(input, existing = {}) {
       existing.commandTemplate ||
       'claude --print "$TASK_PROMPT" --permission-mode auto'
   ).trim();
+  const upgradedCommandTemplate =
+    commandTemplate === LEGACY_CODEX_COMMAND ? DEFAULT_CODEX_COMMAND : commandTemplate;
   const executor =
-    String(input.executor || existing.executor || inferExecutor(commandTemplate)).trim() || "claude";
+    String(input.executor || existing.executor || inferExecutor(upgradedCommandTemplate)).trim() || "claude";
   return {
     ...existing,
     id: existing.id || input.id || id(),
@@ -431,7 +435,7 @@ function normalizeTask(input, existing = {}) {
     images: (Array.isArray(input.images) ? input.images : existing.images || [])
       .filter((img) => img && img.file)
       .map((img) => ({ name: String(img.name || path.basename(img.file)), file: String(img.file) })),
-    commandTemplate,
+    commandTemplate: upgradedCommandTemplate,
     authCheckEnabled: Boolean(input.authCheckEnabled ?? existing.authCheckEnabled ?? true),
     authCheckCommand: String(
       input.authCheckCommand ||
@@ -659,7 +663,7 @@ async function runTask(task, reason = "scheduled") {
   const runShellStep = (label, command, timeoutSeconds) =>
     new Promise((resolve) => {
       log.write(`\n[${nowIso()}] ${label}: ${command}\n`);
-      const child = spawn(command, { cwd, shell: true, env });
+      const child = spawn(command, { cwd, shell: true, env, stdio: ["ignore", "pipe", "pipe"] });
       running.set(task.id, child);
       let timedOut = false;
       const timer = setTimeout(() => {
@@ -704,7 +708,8 @@ async function runTask(task, reason = "scheduled") {
   const child = spawn(task.commandTemplate, {
     cwd,
     shell: true,
-    env
+    env,
+    stdio: ["ignore", "pipe", "pipe"]
   });
 
   running.set(task.id, child);
