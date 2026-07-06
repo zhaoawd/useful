@@ -23,7 +23,11 @@ Codex independently, then sleeps until the next service is due.
 
 - Successful ping: wait `18060` seconds, or 5h1m.
 - Reported session or weekly reset: wait until reset time plus 5 minutes.
-- Transient failure: retry after 30 minutes.
+- Transient failure: Codex retries after 30 minutes; Claude uses exponential
+  backoff starting at 30 minutes and capped at 6 hours.
+- If macOS sleep/wake makes the daemon resume more than 5 minutes late, Claude
+  waits another 10 minutes before its next ping. This avoids a burst of Keychain
+  prompts immediately after opening the laptop lid.
 - Claude and Codex state files are independent.
 
 ## Commands

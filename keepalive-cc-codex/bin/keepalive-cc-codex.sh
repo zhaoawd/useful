@@ -14,6 +14,9 @@ mkdir -p "$STATE_DIR"
 SUCCESS_INTERVAL_SECONDS=18060
 LIMIT_RESET_GRACE_SECONDS=300
 RETRY_AFTER_FAILURE_SECONDS=1800
+CLAUDE_WAKE_DELAY_SECONDS=600
+WAKE_OVERSLEEP_THRESHOLD_SECONDS=300
+CLAUDE_FAILURE_BACKOFF_MAX_SECONDS=21600
 
 # Make sure CLI paths are visible under launchd's minimal PATH.
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
@@ -59,6 +62,65 @@ run_with_timeout() {
   wait "$pid"
 }
 
+service_failure_file() {
+  echo "$STATE_DIR/$1.failures"
+}
+
+reset_service_failures() {
+  rm -f "$(service_failure_file "$1")"
+}
+
+next_failure_delay_seconds() {
+  local service="$1"
+  local file count delay
+
+  if [[ "$service" != "claude" ]]; then
+    echo "$RETRY_AFTER_FAILURE_SECONDS"
+    return
+  fi
+
+  file="$(service_failure_file "$service")"
+  count=0
+  if [[ -f "$file" ]]; then
+    count="$(<"$file")"
+    [[ "$count" == <-> ]] || count=0
+  fi
+
+  count=$((count + 1))
+  echo "$count" >"$file"
+
+  delay=$((RETRY_AFTER_FAILURE_SECONDS * (2 ** (count - 1))))
+  if [[ "$delay" -gt "$CLAUDE_FAILURE_BACKOFF_MAX_SECONDS" ]]; then
+    delay="$CLAUDE_FAILURE_BACKOFF_MAX_SECONDS"
+  fi
+
+  echo "$delay"
+}
+
+maybe_delay_claude_after_wake() {
+  local service="$1"
+  local name="$2"
+  local next_file="$3"
+  local now="$4"
+  local grace_file grace_until
+
+  [[ "$service" == "claude" ]] || return 1
+
+  grace_file="$STATE_DIR/claude.wake_grace_until"
+  [[ -f "$grace_file" ]] || return 1
+
+  grace_until="$(<"$grace_file")"
+  if [[ "$grace_until" == <-> && "$now" -lt "$grace_until" ]]; then
+    echo "--- $name ---"
+    echo "skip: macOS wake grace until $(epoch_ts "$grace_until")"
+    echo "$grace_until" >"$next_file"
+    return 0
+  fi
+
+  rm -f "$grace_file"
+  return 1
+}
+
 run_ping() {
   local service="$1"
   local name="$2"
@@ -78,7 +140,11 @@ run_ping() {
     fi
   fi
 
-  local started ended exit_code output_file reset_epoch next_epoch
+  if maybe_delay_claude_after_wake "$service" "$name" "$next_file" "$now"; then
+    return
+  fi
+
+  local started ended exit_code output_file reset_epoch next_epoch failure_delay
   started="$(date +%s)"
   output_file="$(mktemp "$STATE_DIR/$service.output.XXXXXX")"
 
@@ -94,15 +160,18 @@ run_ping() {
   if [[ "$exit_code" -eq 0 ]]; then
     next_epoch=$((ended + SUCCESS_INTERVAL_SECONDS))
     echo "$next_epoch" >"$next_file"
+    reset_service_failures "$service"
     echo "next: $(epoch_ts "$next_epoch") after successful ping"
   elif reset_epoch="$(parse_reset_epoch "$output_file")" && [[ -n "$reset_epoch" ]]; then
     next_epoch=$((reset_epoch + LIMIT_RESET_GRACE_SECONDS))
     echo "$next_epoch" >"$next_file"
+    reset_service_failures "$service"
     echo "next: $(epoch_ts "$next_epoch") after reported reset"
   else
-    next_epoch=$((ended + RETRY_AFTER_FAILURE_SECONDS))
+    failure_delay="$(next_failure_delay_seconds "$service")"
+    next_epoch=$((ended + failure_delay))
     echo "$next_epoch" >"$next_file"
-    echo "next: $(epoch_ts "$next_epoch") after transient failure"
+    echo "next: $(epoch_ts "$next_epoch") after transient failure (${failure_delay}s backoff)"
   fi
 
   rm -f "$output_file"
@@ -203,7 +272,7 @@ next_attempt_epoch() {
 }
 
 sleep_until_next_attempt() {
-  local now target delay
+  local now target delay woke_at overslept grace_until
   now="$(date +%s)"
   target="$(next_attempt_epoch)"
   delay=$((target - now))
@@ -214,6 +283,14 @@ sleep_until_next_attempt() {
 
   echo "sleep: until $(epoch_ts "$target") (${delay}s)"
   sleep "$delay"
+
+  woke_at="$(date +%s)"
+  overslept=$((woke_at - target))
+  if [[ "$overslept" -ge "$WAKE_OVERSLEEP_THRESHOLD_SECONDS" ]]; then
+    grace_until=$((woke_at + CLAUDE_WAKE_DELAY_SECONDS))
+    echo "$grace_until" >"$STATE_DIR/claude.wake_grace_until"
+    echo "wake-delay: slept past target by ${overslept}s; delaying Claude until $(epoch_ts "$grace_until")"
+  fi
 }
 
 run_cycle() {
