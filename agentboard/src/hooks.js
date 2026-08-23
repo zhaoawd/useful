@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { openDb } from "./db.js";
-import { canonicalPath, repoDir, dataHome } from "./paths.js";
+import { canonicalPath, repoDir, dataHome, configPath } from "./paths.js";
 import { resolveRepo, currentWorktree, upsertAttempt } from "./repo.js";
 import { nowIso } from "./ids.js";
 import { createCheckpoint } from "./checkpoint.js";
@@ -58,7 +58,11 @@ export function installHooks(cwd, provider = "claude-code") {
   }
   const next = spec.build(existing);
   fs.writeFileSync(settingsPath, `${JSON.stringify(next, null, 2)}\n`);
-  return { provider, settingsPath, events: PHASE1_EVENTS };
+
+  // 记录安装时刻：Hook 覆盖率的分母是 Provider 的全部 transcript，
+  // 不划窗口就会把安装之前的历史会话算进去，得出一个必然极低且无意义的比值。
+  const installedAt = recordHookInstall(cwd, provider);
+  return { provider, settingsPath, events: PHASE1_EVENTS, installedAt };
 }
 
 function readHookPayload() {
@@ -103,6 +107,35 @@ export function handleHookEvent(cwd, event, flags) {
     process.stderr.write(`agentboard hook ${event} 失败：${e?.message ?? e}\n`);
   }
   return 0;
+}
+
+function recordHookInstall(cwd, provider) {
+  const { repoId } = resolveRepo(cwd);
+  const file = configPath(repoId);
+  let cfg = {};
+  try {
+    cfg = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    /* 首次安装 */
+  }
+  // 只记录首次安装。重装（升级路径、修复配置）不应重置测量窗口，
+  // 否则窗口一移，之前积累的试用数据就被排除在指标之外了。
+  const existingAt = cfg.hooks_installed_at?.[provider] ?? null;
+  const at = existingAt ?? nowIso();
+  cfg.hooks_installed_at = { ...(cfg.hooks_installed_at ?? {}), [provider]: at };
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `${JSON.stringify(cfg, null, 2)}\n`);
+  return at;
+}
+
+/** metrics 用它作为默认窗口起点。 */
+export function hooksInstalledAt(repoId, provider) {
+  try {
+    const cfg = JSON.parse(fs.readFileSync(configPath(repoId), "utf8"));
+    return cfg.hooks_installed_at?.[provider] ?? null;
+  } catch {
+    return null;
+  }
 }
 
 export function hookFailureLogPath(workdir) {

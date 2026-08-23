@@ -4,6 +4,7 @@ import path from "node:path";
 import { canonicalPath } from "./paths.js";
 import { loadBudget, evaluate } from "./identity.js";
 import { computeAttention } from "./attention.js";
+import { hooksInstalledAt } from "./hooks.js";
 
 /**
  * 18.2 阶段一指标的读出口。
@@ -219,6 +220,12 @@ export const PHASE1_REASONS = [
 ];
 
 export function collectMetrics(db, repoId, cwd, { since = null, provider = "claude-code" } = {}) {
+  // 不指定窗口时默认从 Hook 安装时刻算起。否则 Hook 覆盖率的分母会包含安装之前的
+  // 全部历史会话，得出一个必然极低且无意义的比值。
+  const installedAt = hooksInstalledAt(repoId, provider);
+  const windowSince = since ?? installedAt;
+  const sinceSource = since ? "explicit" : installedAt ? "hooks_installed_at" : "none";
+  since = windowSince;
   const attempts = db
     .prepare("SELECT * FROM attempts WHERE repo_id = ? AND removed_at IS NULL")
     .all(repoId);
@@ -290,6 +297,8 @@ export function collectMetrics(db, repoId, cwd, { since = null, provider = "clau
 
   return {
     since,
+    since_source: sinceSource,
+    hooks_installed_at: installedAt,
     provider,
     hook_coverage: hook,
     facts_coverage: coverage,
@@ -305,7 +314,12 @@ export function renderMetrics(m) {
   const pct = (a, b) => (b === 0 ? "n/a" : `${((a / b) * 100).toFixed(0)}%`);
 
   L.push("AgentBoard 阶段一指标");
-  L.push(m.since ? `窗口: ${m.since} 起` : "窗口: 全部历史");
+  L.push(
+    m.since
+      ? `窗口: ${m.since} 起` +
+          (m.since_source === "hooks_installed_at" ? "（Hook 安装时刻，默认）" : "")
+      : "窗口: 全部历史（Hook 尚未安装，覆盖率分母含安装前的历史会话，仅供参考）",
+  );
   L.push("");
 
   L.push("假设 A — Agent 停止时能自动留下事实记录");
