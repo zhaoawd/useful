@@ -68,6 +68,15 @@ export function runDoctor(db, repoId, cwd, { identityBudget = false } = {}) {
   }
   lines.push("", `verification runs: ${runs.length}，当前完整性校验失败 ${invalid} 条`);
 
+  const failLog = path.join(repoDir(repoId), "hook-failures.log");
+  if (fs.existsSync(failLog)) {
+    const entries = fs.readFileSync(failLog, "utf8").trim().split("\n").filter(Boolean);
+    lines.push("", `Hook 失败记录: ${entries.length} 条 — ${failLog}`);
+    for (const e of entries.slice(-5)) lines.push(`  ${e}`);
+  } else {
+    lines.push("", "Hook 失败记录: 无");
+  }
+
   const obs = db.prepare("SELECT COUNT(*) AS n FROM attention_observations").get().n;
   lines.push(`attention observations: ${obs} 条（只在 Queue 输出变化时写入）`);
 

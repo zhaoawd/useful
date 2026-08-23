@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { openDb } from "./db.js";
-import { canonicalPath } from "./paths.js";
+import { canonicalPath, repoDir, dataHome } from "./paths.js";
 import { resolveRepo, currentWorktree, upsertAttempt } from "./repo.js";
 import { nowIso } from "./ids.js";
 import { createCheckpoint } from "./checkpoint.js";
@@ -96,9 +96,40 @@ export function handleHookEvent(cwd, event, flags) {
       `agentboard: ${r.checkpoint_id} facts=${r.facts_status} (${event})\n`,
     );
   } catch (e) {
+    // Hook 不能让 Agent 的正常退出失败，所以这里吞掉异常并返回 0。
+    // 但只写 stderr 会让失败随终端一起消失——数据库可能正是不可用的那一个，
+    // 因此诊断落到独立的日志文件（4.3 fail-visible）。
+    recordHookFailure(workdir, event, e);
     process.stderr.write(`agentboard hook ${event} 失败：${e?.message ?? e}\n`);
   }
   return 0;
+}
+
+export function hookFailureLogPath(workdir) {
+  try {
+    const { repoId } = resolveRepo(workdir);
+    return path.join(repoDir(repoId), "hook-failures.log");
+  } catch {
+    return path.join(dataHome(), "hook-failures.log");
+  }
+}
+
+function recordHookFailure(workdir, event, err) {
+  try {
+    const file = hookFailureLogPath(workdir);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(
+      file,
+      `${JSON.stringify({
+        at: nowIso(),
+        event,
+        cwd: workdir,
+        error: String(err?.message ?? err),
+      })}\n`,
+    );
+  } catch {
+    /* 日志都写不进去时只能放弃，stderr 仍会输出 */
+  }
 }
 
 function recordSession(db, repoId, worktree, provider, sessionId, event) {

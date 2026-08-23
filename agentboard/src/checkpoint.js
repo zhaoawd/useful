@@ -3,6 +3,7 @@ import * as G from "./git.js";
 import { evaluate, loadBudget } from "./identity.js";
 import { getAttempt, upsertAttempt } from "./repo.js";
 import { latestRevision } from "./tasks.js";
+import { tx } from "./db.js";
 
 /**
  * 10.3 阶段 A：确定性事实采集。
@@ -21,6 +22,7 @@ export function createCheckpoint(db, repoId, worktreePath, { provider, sessionId
   let factsError = null;
   let stateHash = null;
   let availability = "available";
+  let gitObservation = null;
 
   try {
     const budget = loadBudget(repoId);
@@ -56,7 +58,7 @@ export function createCheckpoint(db, repoId, worktreePath, { provider, sessionId
       } else {
         stateHash = evalResult.workspaceStateHash;
         facts.workspace_context_identity = evalResult.workspaceContextIdentity;
-        recordObservationRow(db, repoId, worktreePath, status, evalResult, now);
+        gitObservation = { status, evalResult };
       }
     }
   } catch (e) {
@@ -66,26 +68,39 @@ export function createCheckpoint(db, repoId, worktreePath, { provider, sessionId
   }
 
   const checkpointId = newId("cp");
-  db.prepare(
-    `INSERT INTO checkpoints
+  // 并发 Stop Hook 会同时写这里，走带重试的写事务（见 db.js）
+  tx(db, () => {
+    if (gitObservation) {
+      recordObservationRow(
+        db,
+        repoId,
+        worktreePath,
+        gitObservation.status,
+        gitObservation.evalResult,
+        now,
+      );
+    }
+    db.prepare(
+      `INSERT INTO checkpoints
        (checkpoint_id, repo_id, worktree_path, task_id, task_revision_id, provider, session_id,
         workspace_state_hash, semantic_input_hash, facts_json, facts_status, facts_error,
         semantic_json, semantic_status, semantic_error, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL, 'not_requested', NULL, ?)`,
-  ).run(
-    checkpointId,
-    repoId,
-    worktreePath,
-    attempt?.task_id ?? null,
-    taskRevision?.revision_id ?? null,
-    provider ?? null,
-    sessionId ?? null,
-    stateHash,
-    canonicalJson(facts),
-    factsStatus,
-    factsError,
-    now,
-  );
+    ).run(
+      checkpointId,
+      repoId,
+      worktreePath,
+      attempt?.task_id ?? null,
+      taskRevision?.revision_id ?? null,
+      provider ?? null,
+      sessionId ?? null,
+      stateHash,
+      canonicalJson(facts),
+      factsStatus,
+      factsError,
+      now,
+    );
+  });
 
   return {
     checkpoint_id: checkpointId,

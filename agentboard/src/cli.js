@@ -8,7 +8,7 @@ import { nowIso } from "./ids.js";
 import { createTask, reviseTask, latestRevision, criteriaOf, currentCriterion } from "./tasks.js";
 import { createRecipe } from "./recipes.js";
 import { createCheckpoint } from "./checkpoint.js";
-import { runVerification } from "./verify.js";
+import { runVerification, assertSafeArtifactPath } from "./verify.js";
 import { renderStatus } from "./status.js";
 import { computeAttention } from "./attention.js";
 import { runDoctor } from "./doctor.js";
@@ -253,13 +253,19 @@ function cmdRecipeCreate(cwd, flags, artifacts, rest) {
     ? 0
     : Number(flags["expect-exit"]);
   if (!Number.isInteger(expect)) throw new Error("--expect-exit 必须是整数");
+  // -1 是"进程未启动/被信号终止"的占位值，允许它作为期望值会让这两种失败被判为通过
+  if (expect < 0) throw new Error("--expect-exit 不能为负数");
   // 提前拦截 9.2 的常见陷阱：产物写在工作区内且未被 .gitignore 排除，
   // 会让每次执行都改变源码身份，证据永远判为 invalid。
-  const notIgnored = artifacts.length ? unignoredArtifacts(worktree, artifacts) : [];
+  const recipeCwd = flags.cwd === true ? "." : flags.cwd ?? ".";
+  for (const a of artifacts) assertSafeArtifactPath(a);
+  const notIgnored = artifacts.length
+    ? unignoredArtifacts(worktree, recipeCwd, artifacts)
+    : [];
 
   const out = createRecipe(db, criterion.criterion_revision_id, {
     command: rest,
-    cwd: flags.cwd === true ? "." : flags.cwd ?? ".",
+    cwd: recipeCwd,
     expectedExitCode: expect,
     artifacts,
     approvedBy: process.env.USER || os.userInfo().username || "unknown",
@@ -283,8 +289,11 @@ function cmdRecipeCreate(cwd, flags, artifacts, rest) {
   return 0;
 }
 
-function unignoredArtifacts(worktree, artifacts) {
-  const rels = artifacts.map((a) => String(a).replace(/^\.\//, ""));
+/** 产物相对 Recipe 的 cwd，而 check-ignore 相对 worktree 根，先统一。 */
+function unignoredArtifacts(worktree, recipeCwd, artifacts) {
+  const rels = artifacts.map((a) =>
+    path.relative(worktree, path.resolve(worktree, recipeCwd, String(a))),
+  );
   const ignored = ignoredPaths(worktree, rels);
   return rels.filter((r) => !ignored.has(r));
 }
@@ -336,8 +345,13 @@ function cmdVerify(cwd, flags, rest) {
   const r = runVerification(db, repoId, worktree, criterion, { adHoc, adHocCommand: rest });
 
   const evalNow = computeAttention(db, repoId, cwd);
+  // 必须按当前 worktree + criterion revision 精确匹配：
+  // 同一 criterion 在别的 worktree 上的结论与本次执行无关。
   const stillOpen = evalNow.items.find(
-    (i) => i.rule_family === "verification_problem" && i.subject.criterion_key === criterion.criterion_key,
+    (i) =>
+      i.rule_family === "verification_problem" &&
+      i.subject.worktree_path === worktree &&
+      i.subject.criterion_revision_id === criterion.criterion_revision_id,
   );
 
   const lines = [`Verification ${r.verification_id}`];

@@ -1,6 +1,6 @@
 # agentboard（阶段一）
 
-按 [`AgentBoard_MVP_产品与技术设计规格_v1.2.1.md`](../AgentBoard_MVP_产品与技术设计规格_v1.2.1.md) 第 6.2 节实现的阶段一。
+按 [`AgentBoard_MVP_产品与技术设计规格_v1.2.2.md`](../AgentBoard_MVP_产品与技术设计规格_v1.2.2.md) 第 6.2 节实现的阶段一。
 
 零依赖：Node ESM + 内置 `node:sqlite`，与仓库里 `local-dash` 的约定一致。要求 **Node ≥ 22**。
 
@@ -95,7 +95,7 @@ Commit trailer
 
 ## 试用指标
 
-规格 18.2 给阶段一定了六个指标。`agentboard metrics` 计算其中四个，并明确列出另外两个只能人工判断。
+规格 18.2 给阶段一定了六个指标。`agentboard metrics` 直接算出其中**三个**（Hook 覆盖率、facts 覆盖率、可行动率），为 Ghost Attention 提供生命周期数据但不做最终判定，另外两个（Verification 状态正确率、Queue 信任度）完全依赖人工。输出里如实标注，不为凑满六项而编数字。
 
 **Hook 覆盖率的分母不在 AgentBoard 里。** 如果 Hook 没触发，系统压根不知道有过一次会话——分子分母都来自同一个 Hook，比值会恒等于 1，假设 A 无法证伪。因此分母从 Provider 自己的 transcript 取（`~/.claude/projects/*/*.jsonl`，按行内的 `cwd` 匹配本仓库的 worktree，不猜目录名编码）。
 
@@ -103,13 +103,15 @@ Commit trailer
 
 Ghost Attention 只给出生命周期表（按 `attention_key` 对相邻快照做 diff，见规格 14.5）。"谓词已为 false 但项仍显示"的判定仍需规则测试或输入快照重放——`input_state_hash` 只标识输入，不能单独证明。
 
+可行动率的分母是**阶段一 reason 目录**，不是"历史里出现过的 reason"。没观测到的 reason 单独列出，既不算通过也不算失败。
+
 ## 测试
 
 ```bash
 node test/run.js
 ```
 
-覆盖规格第 18 章的阶段一场景 1、3–13，外加跨族抑制表和观测写入条件。
+覆盖规格第 18 章的阶段一场景 1、3–13，实施评审暴露的 P0/P1 回归，以及跨族抑制表与观测写入条件，共 24 项。
 
 ## 两处曾经的规格盲区（v1.2.1 已回写）
 

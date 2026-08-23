@@ -8,8 +8,10 @@ import { computeAttention } from "./attention.js";
 /**
  * 18.2 阶段一指标的读出口。
  *
- * 六个指标里只有四个能由程序计算，另外两个（Verification 状态正确率、Queue 信任度）
- * 依赖人工判断。这里如实区分，不为了凑满六项而编造数字。
+ * 六个指标里只有三个能由程序直接算出（Hook 覆盖率、facts 覆盖率、可行动率）。
+ * Ghost Attention 只能提供生命周期数据，最终判定仍需规则测试或输入快照重放；
+ * Verification 状态正确率与 Queue 信任度完全依赖人工判断。
+ * 这里如实区分，不为了凑满六项而编造数字。
  */
 
 /**
@@ -56,7 +58,6 @@ function listProviderSessions(provider, worktreePaths, since) {
   if (!fs.existsSync(root)) {
     return { available: false, reason: `${root} 不存在，无法取得会话总数` };
   }
-  const wanted = new Set(worktreePaths);
   const sessions = [];
   for (const dir of fs.readdirSync(root)) {
     const dirPath = path.join(root, dir);
@@ -72,7 +73,9 @@ function listProviderSessions(provider, worktreePaths, since) {
       const file = path.join(dirPath, name);
       const s = spec.readSession(file);
       if (!s) continue;
-      if (!wanted.has(canonicalPath(s.cwd))) continue;
+      // 会话可能从仓库子目录启动，cwd 不等于 worktree 根，必须按前缀归属；
+      // 否则这些会话不进分母，覆盖率会偏高。
+      if (!belongsTo(canonicalPath(s.cwd), worktreePaths)) continue;
       let mtime = null;
       try {
         mtime = fs.statSync(file).mtime.toISOString();
@@ -84,6 +87,11 @@ function listProviderSessions(provider, worktreePaths, since) {
     }
   }
   return { available: true, root, sessions };
+}
+
+/** 会话 cwd 落在某个 worktree 之内即归属于它（子目录启动的会话同样计入分母）。 */
+function belongsTo(cwd, worktreePaths) {
+  return worktreePaths.some((w) => cwd === w || cwd.startsWith(`${w}${path.sep}`));
 }
 
 /** 按 attention_key 对相邻快照做 diff（14.5 / 18.2.B）。 */
@@ -155,7 +163,7 @@ export function diffSnapshots(rows) {
 }
 
 /** 18.2.C 可行动率：每个 reason 是否都带 why / clear_when / suggested_action。 */
-export function actionability(rows) {
+export function actionability(rows, catalog = PHASE1_REASONS) {
   const byReason = new Map();
   for (const row of rows) {
     let items;
@@ -181,22 +189,48 @@ export function actionability(rows) {
       });
     }
   }
-  const all = [...byReason.values()];
+  const observed = [...byReason.values()];
+  // 18.2.C 的目标是"每个 reason 100%"，而不是"历史里出现过的 reason 100%"。
+  // 没观测到的 reason 不能算通过，也不能算失败——单列出来。
+  const observedNames = new Set(observed.map((r) => r.reason));
+  const notObserved = catalog.filter((r) => !observedNames.has(r));
   return {
-    reasons: all,
-    total: all.length,
-    actionable: all.filter((r) => r.actionable).length,
+    reasons: observed,
+    catalog_size: catalog.length,
+    observed: observed.length,
+    actionable: observed.filter((r) => r.actionable).length,
+    not_observed: notObserved,
   };
 }
+
+/** 阶段一实际会产生的 reason（14.2）。阶段二的 reason 不计入目录。 */
+export const PHASE1_REASONS = [
+  "checkpoint_problem / missing_facts",
+  "verification_problem / no_recipe",
+  "verification_problem / no_evidence",
+  "verification_problem / failing_current",
+  "verification_problem / invalid_evidence",
+  "verification_problem / stale_source",
+  "verification_problem / stale_spec",
+  "attempt_problem / identity_budget_exceeded",
+  "attempt_problem / assignment_conflict",
+  "attempt_problem / unassigned",
+  "repository_problem / git_scan_failed",
+];
 
 export function collectMetrics(db, repoId, cwd, { since = null, provider = "claude-code" } = {}) {
   const attempts = db
     .prepare("SELECT * FROM attempts WHERE repo_id = ? AND removed_at IS NULL")
     .all(repoId);
-  const worktreePaths = attempts.map((a) => a.worktree_path);
+  // 分母要含试用期内已删除的 worktree：那些会话真实发生过，
+  // 只统计当前存在的 worktree 会让覆盖率偏高。
+  const allWorktreePaths = db
+    .prepare("SELECT worktree_path FROM attempts WHERE repo_id = ?")
+    .all(repoId)
+    .map((a) => a.worktree_path);
 
   // --- 假设 A：Hook 覆盖率 ---
-  const external = listProviderSessions(provider, worktreePaths, since);
+  const external = listProviderSessions(provider, allWorktreePaths, since);
   const hookSessions = db
     .prepare("SELECT DISTINCT session_id FROM sessions WHERE repo_id = ? AND provider = ?")
     .all(repoId, provider)
@@ -248,9 +282,11 @@ export function collectMetrics(db, repoId, cwd, { since = null, provider = "clau
         .all(since)
     : db.prepare("SELECT * FROM attention_observations ORDER BY observed_at").all();
 
-  const checkpointCount = db
-    .prepare("SELECT COUNT(*) AS n FROM checkpoints WHERE repo_id = ?")
-    .get(repoId).n;
+  const checkpointCount = since
+    ? db
+        .prepare("SELECT COUNT(*) AS n FROM checkpoints WHERE repo_id = ? AND created_at >= ?")
+        .get(repoId, since).n
+    : db.prepare("SELECT COUNT(*) AS n FROM checkpoints WHERE repo_id = ?").get(repoId).n;
 
   return {
     since,
@@ -331,9 +367,15 @@ export function renderMetrics(m) {
     }
   }
   const a = m.actionability;
-  L.push(`  可行动率: ${a.actionable}/${a.total} (${pct(a.actionable, a.total)})`);
+  L.push(
+    `  可行动率: ${a.actionable}/${a.observed} (${pct(a.actionable, a.observed)})` +
+      `  — 已观测到 ${a.observed}/${a.catalog_size} 个 reason`,
+  );
   for (const r of a.reasons) {
     if (!r.actionable) L.push(`    缺 why / clear_when / suggested_action: ${r.reason}`);
+  }
+  if (a.not_observed.length) {
+    L.push(`    尚未观测到（无法据此判定可行动性）: ${a.not_observed.join("、")}`);
   }
   L.push("");
 

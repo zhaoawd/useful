@@ -100,10 +100,34 @@ export function makeSandbox(name) {
     return { path: fs.realpathSync(wtPath), branch };
   };
 
+  /**
+   * 并发跑 n 个 agentboard 子命令，返回各自的退出码。
+   * 测试框架是同步的，因此用 shell 起后台进程再 wait，而不是在 JS 里同步轮询。
+   */
+  const concurrent = (args, n) => {
+    const errFile = path.join(root, "concurrent.err");
+    const script =
+      `pids=""; ` +
+      `for i in $(seq 1 ${n}); do ` +
+      `"${process.execPath}" "${BIN}" ${args.join(" ")} >/dev/null 2>>"${errFile}" & ` +
+      `pids="$pids $!"; done; ` +
+      `codes=""; for p in $pids; do wait $p; codes="$codes $?"; done; echo $codes`;
+    const r = spawnSync("sh", ["-c", script], { cwd: repo, env, encoding: "utf8" });
+    const codes = (r.stdout ?? "").trim().split(/\s+/).filter(Boolean).map(Number);
+    let stderr = "";
+    try {
+      stderr = fs.readFileSync(errFile, "utf8");
+    } catch {
+      /* 没有失败就没有这个文件 */
+    }
+    return { codes, stderr };
+  };
+
   return {
     root,
     home,
     repo,
+    concurrent,
     repoReal: fs.realpathSync(repo),
     env,
     git,

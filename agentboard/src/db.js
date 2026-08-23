@@ -5,6 +5,12 @@ import { dbPath, repoDir } from "./paths.js";
 
 export const SCHEMA_VERSION = 1;
 
+/**
+ * 多个 Agent 同时停止是核心场景：Stop Hook 会并发写同一个 SQLite。
+ * 没有 busy_timeout 时并发写直接抛 SQLITE_BUSY，事实记录会静默丢失。
+ */
+export const BUSY_TIMEOUT_MS = Number(process.env.AGENTBOARD_BUSY_TIMEOUT_MS ?? 10000);
+
 /** 第 8.3 节的表定义，逐字对应规格。 */
 const SCHEMA = `
 CREATE TABLE repositories (
@@ -204,6 +210,7 @@ export function openDb(repoId, { create = false } = {}) {
   }
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const db = new DatabaseSync(file);
+  db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
   db.exec("PRAGMA journal_mode = WAL");
   db.exec("PRAGMA foreign_keys = ON");
   db.exec("PRAGMA synchronous = NORMAL");
@@ -227,15 +234,45 @@ export function openDb(repoId, { create = false } = {}) {
   return db;
 }
 
-/** 所有多表写入都必须走这里，保证同事务（见 8.3 对 spec_json 与 criterion 表的约束）。 */
-export function tx(db, fn) {
-  db.exec("BEGIN");
-  try {
-    const out = fn();
-    db.exec("COMMIT");
-    return out;
-  } catch (e) {
-    db.exec("ROLLBACK");
-    throw e;
+function isBusy(e) {
+  return /SQLITE_BUSY|database is locked/i.test(String(e?.message ?? e));
+}
+
+/**
+ * 写事务。busy_timeout 覆盖不到的情况（BEGIN IMMEDIATE 之间的竞争）再退避重试。
+ * 事实记录丢失比慢一点严重得多。
+ */
+export function tx(db, fn, { attempts = 5 } = {}) {
+  for (let i = 0; ; i++) {
+    try {
+      db.exec("BEGIN IMMEDIATE");
+    } catch (e) {
+      if (isBusy(e) && i < attempts - 1) {
+        sleepMs(25 * 2 ** i);
+        continue;
+      }
+      throw e;
+    }
+    try {
+      const out = fn();
+      db.exec("COMMIT");
+      return out;
+    } catch (e) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        /* 事务可能已被 SQLite 自行回滚 */
+      }
+      if (isBusy(e) && i < attempts - 1) {
+        sleepMs(25 * 2 ** i);
+        continue;
+      }
+      throw e;
+    }
   }
+}
+
+/** 同步退避。Hook 路径全程同步，不能用 setTimeout。 */
+function sleepMs(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }

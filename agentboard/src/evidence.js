@@ -46,6 +46,42 @@ export function recheckEvidence(repoId, run) {
     return { status: "invalid", detail };
   }
 
+  // 采集时就缺产物的 run 必须判为 invalid。
+  // 缺失的产物压根不会进 manifest.evidence.files，只逐个校验 files 会漏掉它们，
+  // 而 capture_integrity_status 按设计不被规则读取——两头落空就会放行一个
+  // 没有产物的 run 成为 passing_current，直接破坏产品承诺。
+  const missingAtCapture = manifest.integrity?.missing_artifacts ?? 0;
+  if (missingAtCapture > 0) {
+    detail.missing_or_mismatched_files.push({
+      path: "(declared artifacts)",
+      problem: "missing_at_capture",
+      count: missingAtCapture,
+    });
+    return { status: "invalid", detail };
+  }
+
+  // 交叉核对：Recipe 声明过的产物必须都出现在 manifest 里
+  const captured = new Set((manifest.evidence?.files ?? []).map((f) => f.path));
+  for (const declared of manifest.declared_artifacts ?? []) {
+    if (!captured.has(declared)) {
+      detail.missing_or_mismatched_files.push({
+        path: declared,
+        problem: "declared_but_not_captured",
+      });
+    }
+  }
+  if (detail.missing_or_mismatched_files.length) return { status: "invalid", detail };
+
+  // 进程未启动或被信号终止，不能因为退出码碰巧等于期望值就算通过
+  if (manifest.execution?.spawn_failed || manifest.execution?.signal) {
+    detail.missing_or_mismatched_files.push({
+      path: "(execution)",
+      problem: manifest.execution.spawn_failed ? "spawn_failed" : "killed_by_signal",
+      signal: manifest.execution.signal ?? null,
+    });
+    return { status: "invalid", detail };
+  }
+
   const expected = [
     { rel: "stdout.log", sha: manifest.evidence?.stdout_sha256 },
     { rel: "stderr.log", sha: manifest.evidence?.stderr_sha256 },

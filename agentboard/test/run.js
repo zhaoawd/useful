@@ -383,12 +383,15 @@ test("metrics：生命周期 diff 按 attention_key 计算，可行动率覆盖�
   const m = JSON.parse(s.abOk(["metrics", "--json"]).stdout);
 
   // 每个出现过的 reason 都必须带 why / clear_when / suggested_action（18.2.C）
-  assert.ok(m.actionability.total > 0);
+  assert.ok(m.actionability.observed > 0);
   assert.equal(
     m.actionability.actionable,
-    m.actionability.total,
+    m.actionability.observed,
     `不可行动的 reason: ${m.actionability.reasons.filter((r) => !r.actionable).map((r) => r.reason)}`,
   );
+  // 目录里没观测到的 reason 单列，不能被算成通过
+  assert.ok(m.actionability.catalog_size >= m.actionability.observed);
+  assert.ok(Array.isArray(m.actionability.not_observed));
 
   // 生命周期按 attention_key 计算，不是按快照条数
   const closedKeys = m.lifecycle.closed.map((c) => c.rule_family);
@@ -444,6 +447,146 @@ test("metrics：第一份快照里已存在的项，时长标为下界", () => {
     { from: withBump.ruleVersionChanges[0].from, to: withBump.ruleVersionChanges[0].to },
     { from: "1", to: "2" },
   );
+});
+
+test("P0-1：声明的产物缺失时不得形成 passing_current", () => {
+  const s = makeSandbox("missing-artifact");
+  s.abOk(["init"]);
+  s.abOk(["task", "create", "T-1", "--goal", "g", "--ac", "AC-1=行为"]);
+  s.write("check.sh", "#!/bin/sh\nexit 0\n");           // 从不生成 junit.xml
+  fs.chmodSync(path.join(s.repo, "check.sh"), 0o755);
+  s.write(".gitignore", "junit.xml\n");
+  s.git(["add", "-A"]);
+  s.git(["commit", "-qm", "init"]);
+  s.abOk(["recipe", "create", "--criterion", "AC-1", "--artifact", "junit.xml", "--", "./check.sh"]);
+
+  const out = s.abOk(["verify", "--criterion", "AC-1"]).stdout;
+  assert.doesNotMatch(out, /Derived result: passing_current/);
+
+  const items = pick(s.attention(), "verification_problem");
+  assert.equal(items.length, 1);
+  assert.equal(items[0].reason, "invalid_evidence");
+  assert.ok(
+    items[0].why.missing_or_mismatched_files.some((f) => f.problem === "missing_at_capture"),
+  );
+});
+
+test("P0-2：同一 criterion 在不同 worktree 上的结论不得互相覆盖", () => {
+  const s = makeSandbox("multi-wt");
+  s.abOk(["init"]);
+  s.abOk(["task", "create", "T-1", "--goal", "g", "--ac", "AC-1=行为"]);
+  s.write("check.sh", "#!/bin/sh\nexit 0\n");
+  fs.chmodSync(path.join(s.repo, "check.sh"), 0o755);
+  s.git(["add", "-A"]);
+  s.git(["commit", "-qm", "init"]);
+  s.abOk(["recipe", "create", "--criterion", "AC-1", "--", "./check.sh"]);
+  s.abOk(["verify", "--criterion", "AC-1"]);
+
+  const wt = s.addWorktree("wt2", "b2");
+  s.abOk(["task", "assign", "T-1", "--worktree", wt.path], { cwd: wt.path });
+  fs.writeFileSync(path.join(wt.path, "check.sh"), "#!/bin/sh\nexit 1\n");
+  fs.chmodSync(path.join(wt.path, "check.sh"), 0o755);
+
+  // 第二个现场的 verify 只能反映它自己的结论
+  const out = s.abOk(["verify", "--criterion", "AC-1"], { cwd: wt.path }).stdout;
+  assert.match(out, /Derived result: failing_current/);
+
+  // 两个现场各有一条，互不覆盖
+  const items = pick(s.attention(), "verification_problem");
+  const byPath = Object.fromEntries(items.map((i) => [i.subject.worktree_path, i.reason]));
+  assert.equal(items.length, 1, `主 worktree 已通过，只应剩 wt2 一条：${JSON.stringify(byPath)}`);
+  assert.equal(byPath[wt.path], "failing_current");
+
+  // 主 worktree 改源码后两条并存，attention_key 必须不同
+  s.write("src.txt", "changed\n");
+  const both = pick(s.attention(), "verification_problem");
+  assert.equal(both.length, 2);
+  assert.equal(new Set(both.map((i) => i.attention_key)).size, 2);
+  const reasons = Object.fromEntries(both.map((i) => [i.subject.worktree_path, i.reason]));
+  assert.equal(reasons[s.repoReal], "stale_source");
+  assert.equal(reasons[wt.path], "failing_current");
+});
+
+test("P0-3：并发 checkpoint 不得因 database is locked 丢记录", () => {
+  const s = ready("concurrent");
+  const N = 24;
+  const { codes, stderr } = s.concurrent(["checkpoint"], N);
+  assert.equal(codes.length, N, "应当拿到 N 个退出码");
+  const failed = codes.filter((c) => c !== 0);
+  assert.equal(failed.length, 0, `失败 ${failed.length}/${N}：${stderr.slice(0, 400)}`);
+  assert.doesNotMatch(stderr, /database is locked/);
+  assert.equal(s.query("SELECT COUNT(*) AS n FROM checkpoints")[0].n, N, "不得丢记录");
+});
+
+test("P1：进程未启动不得因退出码占位值被判为通过", () => {
+  const s = makeSandbox("spawn-fail");
+  s.abOk(["init"]);
+  s.abOk(["task", "create", "T-1", "--goal", "g", "--ac", "AC-1=行为"]);
+
+  // -1 是"未启动/被信号终止"的占位值，不能作为期望退出码
+  const rejected = s.ab([
+    "recipe", "create", "--criterion", "AC-1", "--expect-exit", "-1", "--", "./nope",
+  ]);
+  assert.equal(rejected.code, 1);
+  assert.match(rejected.stderr, /不能为负数/);
+
+  s.abOk(["recipe", "create", "--criterion", "AC-1", "--", "./definitely-not-here"]);
+  const out = s.abOk(["verify", "--criterion", "AC-1"]).stdout;
+  assert.doesNotMatch(out, /Derived result: passing_current/);
+});
+
+test("P1：产物路径不得逃出执行目录", () => {
+  const s = makeSandbox("traversal");
+  s.abOk(["init"]);
+  s.abOk(["task", "create", "T-1", "--goal", "g", "--ac", "AC-1=行为"]);
+  for (const bad of ["../../../board.sqlite", "/etc/passwd"]) {
+    const r = s.ab(["recipe", "create", "--criterion", "AC-1", "--artifact", bad, "--", "true"]);
+    assert.equal(r.code, 1, `应拒绝 ${bad}`);
+    assert.match(r.stderr, /产物路径/);
+  }
+});
+
+test("P1：input_state_hash 必须能区分输入变化", () => {
+  const s = ready("input-hash");
+  const h = () => JSON.parse(s.abOk(["status", "--json"]).stdout).input_state_hash;
+  const before = h();                       // no_evidence
+  s.abOk(["verify", "--criterion", "AC-2"]);
+  const after = h();                        // Queue 变空
+  assert.notEqual(before, after, "verify 改变了输入，哈希必须随之变化");
+});
+
+test("P1：metrics --since 必须同时约束 Checkpoint 计数", () => {
+  const s = ready("since");
+  s.abOk(["checkpoint"]);
+  const all = JSON.parse(s.abOk(["metrics", "--json"]).stdout);
+  assert.ok(all.checkpoints > 0);
+  const future = JSON.parse(s.abOk(["metrics", "--json", "--since", "2999-01-01T00:00:00Z"]).stdout);
+  assert.equal(future.checkpoints, 0);
+});
+
+test("P1：产物的 ignore 检查与漂移归因必须相对 Recipe 的 --cwd", () => {
+  const s = makeSandbox("recipe-cwd");
+  s.abOk(["init"]);
+  s.abOk(["task", "create", "T-1", "--goal", "g", "--ac", "AC-1=行为"]);
+  s.write("sub/check.sh", "#!/bin/sh\nprintf '{}' > junit.json\nexit 0\n");
+  fs.chmodSync(path.join(s.repo, "sub/check.sh"), 0o755);
+  s.write(".gitignore", "sub/junit.json\n");   // 正确 ignore 的是 sub/ 下那个
+  s.git(["add", "-A"]);
+  s.git(["commit", "-qm", "init"]);
+
+  const created = s.abOk([
+    "recipe", "create", "--criterion", "AC-1",
+    "--cwd", "sub", "--artifact", "junit.json", "--", "./check.sh",
+  ]);
+  assert.doesNotMatch(
+    created.stderr,
+    /未被 \.gitignore 排除/,
+    "产物相对 --cwd 解析后已被 ignore，不应再警告",
+  );
+
+  const out = s.abOk(["verify", "--criterion", "AC-1"]).stdout;
+  assert.match(out, /Derived result: passing_current/);
+  assert.equal(pick(s.attention(), "verification_problem").length, 0);
 });
 
 test("跨族抑制表（14.2）", () => {

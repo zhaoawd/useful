@@ -6,6 +6,7 @@ import { scanWorktrees, assignmentCandidates, ASSIGNMENT_PRIORITY } from "./repo
 import { latestRevision, criteriaOf } from "./tasks.js";
 import { deriveVerification, deriveClaim } from "./derive.js";
 import { parseRecipe } from "./recipes.js";
+import { recheckEvidence } from "./evidence.js";
 
 /** 规则版本。规则条件、优先级或抑制关系变化时必须递增（写入 attention_observations）。 */
 export const RULE_VERSION = "1";
@@ -201,18 +202,66 @@ function verificationItem(db, repoId, attempt, criterion, taskId, result, availa
     }
   }
 
-  return item("verification_problem", "criterion", criterion.criterion_revision_id, reason, {
-    severity,
-    subject: { ...attemptSubject(repoId, attempt), task_id: taskId, criterion_key: key },
-    availability,
-    message: MESSAGES[reason],
-    why,
-    clear_when:
-      reason === "no_recipe"
-        ? ["为该 criterion 登记 Recipe"]
-        : ["用当前 Recipe 在当前源码上验证通过"],
-    suggested_action: action,
-  });
+  // Verification 是针对**每个 worktree 的当前源码**计算的：同一个 criterion 在两个
+  // worktree 上可以同时是 stale_source 和 failing_current。只用 criterion_revision_id
+  // 做 key 会让两者共用一条，collapseFamily 静默丢掉其中一个真实结论。
+  // 因此主体是 (attempt, criterion_revision)。
+  return item(
+    "verification_problem",
+    "criterion",
+    `${attempt.worktree_path}:${criterion.criterion_revision_id}`,
+    reason,
+    {
+      severity,
+      subject: {
+        ...attemptSubject(repoId, attempt),
+        task_id: taskId,
+        criterion_key: key,
+        criterion_revision_id: criterion.criterion_revision_id,
+      },
+      availability,
+      message: MESSAGES[reason],
+      why,
+      clear_when:
+        reason === "no_recipe"
+          ? ["为该 criterion 登记 Recipe"]
+          : ["用当前 Recipe 在当前源码上验证通过"],
+      suggested_action: action,
+    },
+  );
+}
+
+/**
+ * 该 criterion 这一轮判定实际消费掉的输入。
+ * 包含证据当前完整性——产物被删除时 attempt 与 run 行都没变，只有它会变。
+ */
+function criterionInput(db, repoId, criterion, result) {
+  const runs = db
+    .prepare(
+      `SELECT verification_id, run_kind, recipe_revision_id, exit_code,
+              source_content_identity_json, identity_equal_before_after
+         FROM verification_runs WHERE criterion_revision_id = ?
+        ORDER BY finished_at`,
+    )
+    .all(criterion.criterion_revision_id)
+    .map((r) => ({
+      id: r.verification_id,
+      kind: r.run_kind,
+      recipe: r.recipe_revision_id,
+      exit: r.exit_code,
+      src: sha256(r.source_content_identity_json),
+      equal: r.identity_equal_before_after,
+    }));
+  return {
+    criterion_revision_id: criterion.criterion_revision_id,
+    criterion_sha256: criterion.criterion_sha256,
+    current_recipe: result.recipe?.recipe_revision_id ?? null,
+    selected_run: result.selectedRun?.verification_id ?? null,
+    selected_run_integrity: result.selectedRun
+      ? recheckEvidence(repoId, result.selectedRun).status
+      : null,
+    runs,
+  };
 }
 
 function readDrift(repoId, run) {
@@ -280,12 +329,19 @@ export function computeAttention(db, repoId, cwd) {
   for (const attempt of attempts) {
     const evalResult = evaluate(repoId, attempt.worktree_path, budget);
     const availability = evalResult.availability;
-    inputs.attempts.push({
+    const attemptInput = {
       worktree_path: attempt.worktree_path,
       task_id: attempt.task_id,
+      assignment_source: attempt.assignment_source,
       availability,
       workspace_state_hash: evalResult.workspaceStateHash ?? null,
-    });
+      // 14.5 要求 input_state_hash 能区分"输入变化"和"相同输入产生不同输出"。
+      // 只放 attempt 层的字段不够：verify 之后 attempt 层完全没变，
+      // 哈希却必须变，否则两种情况分不开。
+      covering_checkpoint: null,
+      criteria: [],
+    };
+    inputs.attempts.push(attemptInput);
 
     if (availability === "git_state_unavailable") {
       raw.push(
@@ -378,6 +434,17 @@ export function computeAttention(db, repoId, cwd) {
       }
     }
 
+    attemptInput.covering_checkpoint = evalResult.workspaceStateHash
+      ? (db
+          .prepare(
+            `SELECT checkpoint_id FROM checkpoints
+              WHERE repo_id = ? AND worktree_path = ?
+                AND facts_status = 'succeeded' AND workspace_state_hash = ?
+              ORDER BY created_at LIMIT 1`,
+          )
+          .get(repoId, attempt.worktree_path, evalResult.workspaceStateHash)?.checkpoint_id ?? null)
+      : null;
+
     // checkpoint_problem / missing_facts
     if (
       availability === "available" &&
@@ -418,6 +485,7 @@ export function computeAttention(db, repoId, cwd) {
             evalResult.sourceContentIdentity,
             availability,
           );
+          attemptInput.criteria.push(criterionInput(db, repoId, criterion, result));
           const it = verificationItem(
             db,
             repoId,

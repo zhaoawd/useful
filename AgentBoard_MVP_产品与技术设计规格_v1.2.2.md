@@ -4,17 +4,37 @@
 
 | 文档项 | 内容 |
 |---|---|
-| 版本 | v1.2.1（两周试用规格，分阶段实施） |
-| 日期 | 2026-08-23 |
+| 版本 | v1.2.2（两周试用规格，分阶段实施） |
+| 日期 | 2026-08-24 |
 | 状态 | 阶段一已实现，规格与实现一致 |
 | 目标用户 | 长时间使用 AI 编程 Agent 推进 Git 项目的个人开发者或小团队 |
 | 核心交付 | 阶段一：`checkpoint`、`verify`、`status` 三个日常主命令，`recipe create` 一个设置命令，一个 Provider Hook，SQLite 数据库 |
-| 相对 v1.0 / v1.1 / v1.2 的变化 | 见第 0 章 |
+| 相对既往版本的变化 | 见第 0 章 |
 | 参考实现 | `agentboard/`（Node ESM + `node:sqlite`，零依赖，要求 Node ≥ 22） |
+| 阶段一验收 | 第 18 章场景 1、3–13 + 实施评审回归，共 24 项自动化测试 |
 
 # 0. 修订说明
 
-## 0.1 v1.2 → v1.2.1
+## 0.1 v1.2.1 → v1.2.2
+
+阶段一实现完成后的一轮实施评审，暴露三个会产生或隐藏错误结论的问题。均已修复并补回归测试。
+
+| 编号 | 问题 | 修补 |
+|---|---|---|
+| A | 声明的产物缺失时仍可得到 `passing_current`。缺失的产物根本不会进 manifest 的 files 列表，逐个校验 files 漏掉它们；而 `capture_integrity_status` 按设计不被规则读取，两头落空 | 9.4 明确 `current_evidence_integrity` 必须校验声明产物齐备，以及进程未启动/被信号终止 |
+| B | Verification Attention 的主体只有 criterion revision。同一 Task 关联到两个 worktree 时，两个真实结论共用一条 `attention_key`，其中一个被族内收敛静默丢弃 | 14.2 把主体改为 `(attempt, criterion revision)` |
+| C | 并发 Stop Hook 直接遇到 `database is locked`，事实记录丢失 | 8.2 增加 `busy_timeout` 与写事务重试；16.4 要求 Hook 失败留下可持久化诊断 |
+
+同时收紧的判定与口径：
+
+- 9.4：`expected_exit_code` 禁止为负。进程未启动或被信号终止用 `-1` 占位，允许它作为期望值会让这两种失败被判为通过；
+- 11.1：Recipe 的 `artifacts` 禁止绝对路径与 `..`，否则可逃出 evidence 目录覆盖仓库数据库；
+- 13.5：产物的 ignore 检查与 11.3 的漂移归因都必须相对 Recipe 的 `cwd` 解析，而不是 worktree 根；
+- 14.5：`input_state_hash` 必须覆盖 Checkpoint 覆盖关系、criterion revision、当前 Recipe、Verification run 与所选 run 的当前证据完整性。只放 attempt 层字段时，`verify` 前后哈希不变，无法区分"输入变化"与"相同输入产生不同输出"；
+- 18.2：可行动率的分母是**阶段一 reason 目录**，未观测到的 reason 单列，不计入通过；Hook 覆盖率的分母需按 `cwd` 前缀归属并包含试用期内已删除的 worktree；
+- 场景 5 按实际算法修正（见 18.1）。
+
+## 0.2 v1.2 → v1.2.1
 
 v1.2.1 不改变阶段划分、规则族或产品承诺。它记录阶段一实现过程中暴露的两处规格盲区，以及两项实现层面的取舍。
 
@@ -32,7 +52,7 @@ v1.2.1 不改变阶段划分、规则族或产品承诺。它记录阶段一实�
 | C | 9.2 `index_tree_sha` | 由 `git ls-files -s` 的完整索引条目摘要得出，而不是 `git write-tree`。后者会向对象库写入新对象，扫描类操作不应有副作用 |
 | D | 7.4 `canonical_worktree_path` | 不做大小写归一化。`realpath` 已按磁盘真实名称解析，不同写法的输入本就收敛到同一字符串；再转小写只会让显示路径与磁盘实际名称不一致 |
 
-## 0.2 v1.1 → v1.2
+## 0.3 v1.1 → v1.2
 
 v1.2 修复 v1.1 中的实施阻断问题。核心是两条：**阶段一不存在 Claim 与 Decision，因此依赖它们的能力全部移入阶段二**；**Verification 的派生必须先选出当前有效记录，再判断结果**。
 
@@ -59,7 +79,7 @@ v1.2 修复 v1.1 中的实施阻断问题。核心是两条：**阶段一不存�
 
 阶段一因此不再包含 Claim。**核心承诺仍由阶段一验收**：场景 3 中 `verify --ad-hoc -- true` 不能形成 `passing_current`，已经足以证伪“自报即通过”。Claim 相关的场景 2 在阶段二补齐。
 
-## 0.3 v1.0 → v1.1
+## 0.4 v1.0 → v1.1
 
 v1.1 不改变产品判断和核心闭环，只修补 v1.0 中会影响 `verified` 可信度与 Attention 可用性的定义缺口，并把原一周实施拆成两个阶段。
 
@@ -76,7 +96,7 @@ v1.1 不改变产品判断和核心闭环，只修补 v1.0 中会影响 `verifie
 | 9 | 增加验收场景 9，修订场景 1 / 2 / 3 / 7 | 18.1 |
 | 10 | 增加已知缺口清单，明确不进入阶段一的内容 | 20.8 |
 
-## 0.4 收敛原则
+## 0.5 收敛原则
 
 v1.1 起适用，v1.2 继续沿用：
 
@@ -88,7 +108,7 @@ v1.1 起适用，v1.2 继续沿用：
 
 # 目录
 
-0. 修订说明（v1.2 → v1.2.1、v1.1 → v1.2、v1.0 → v1.1）  
+0. 修订说明（v1.2.1 → v1.2.2 起，逐版倒序）  
 1. 执行摘要  
 2. 背景与问题定义  
 3. 产品目标与非目标  
@@ -867,10 +887,15 @@ macOS 可映射到：
 ## 8.2 SQLite 设置
 
 ```sql
+PRAGMA busy_timeout = 10000;
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 PRAGMA synchronous = NORMAL;
 ```
+
+`busy_timeout` 是必需的，不是调优项：多个 Agent 同时停止是核心场景，Stop Hook 会并发写同一个数据库。没有它并发写直接抛 `SQLITE_BUSY`，而 Hook 按 16.4 不能让 Agent 退出失败，异常被吞掉后事实记录就静默丢失了。
+
+写入还必须走带退避重试的 `BEGIN IMMEDIATE` 事务，覆盖 `busy_timeout` 管不到的事务起始竞争。
 
 ## 8.3 主要表
 
@@ -1164,10 +1189,17 @@ CREATE TABLE verification_runs (
 
 ```text
 current_evidence_integrity(run) =
-  重新读取 manifest、stdout、stderr 和 artifacts
-  校验 sha256 是否与记录一致
+  1. manifest 存在且 sha256 与 verification_runs 记录一致
+  2. 采集时的 missing_artifacts 为 0，
+     且 Recipe 声明过的每个产物都出现在 manifest 的 files 中
+  3. 进程既未 spawn 失败，也未被信号终止
+  4. stdout、stderr 与每个 artifact 的 sha256 与 manifest 一致
   → valid | invalid
 ```
+
+第 2 步不能省略。缺失的产物根本不会进入 `files` 列表，只逐个校验 `files` 会全部通过；而 `capture_integrity_status` 按设计不被规则读取。两处都不查，就会放行一个没有产物的 run 成为 `passing_current`，直接破坏产品承诺。
+
+第 3 步同理：进程未启动或被信号终止时退出码只能用占位值表示，必须独立判失败，不能依赖它与 `expected_exit_code` 的比较。
 
 `passing_current` 读取 `current_evidence_integrity`，不读 `capture_integrity_status`。后者只在 `status --all` 中作为历史信息显示。
 
@@ -1764,6 +1796,10 @@ approved_by: kolar
 
 `approved_by` 只记录归属，不是安全控制，见 7.9。
 
+`artifacts` 中的路径相对 Recipe 的 `cwd`，且必须落在其内：**禁止绝对路径，禁止包含 `..`**。否则 `../../../board.sqlite` 一类的路径会在收集产物时逃出 evidence 目录，覆盖仓库数据库。
+
+`expected_exit_code` **禁止为负**。进程未启动或被信号终止时退出码只能用 `-1` 占位，允许负值作为期望值会让这两种失败被判为通过。
+
 ## 11.2 唯一自动验证入口
 
 ```bash
@@ -2065,7 +2101,11 @@ agentboard recipe create --criterion AC-2 \
 
 登记 criterion 与验证命令的映射，创建不可变 Recipe Revision。这是 `passing_current` 的前提，是用户操作。
 
-登记时必须用 `git check-ignore` 检查每个 `--artifact` 路径是否已被 `.gitignore` 排除。未排除时警告：
+登记时必须用 `git check-ignore` 检查每个 `--artifact` 路径是否已被 `.gitignore` 排除。
+
+产物路径相对 Recipe 的 `--cwd`，而 `check-ignore` 相对 worktree 根，**两者必须先统一**；11.3 的漂移归因同理（untracked 路径也相对 worktree 根）。不统一就会在 `--cwd sub --artifact junit.json` 且 `sub/junit.json` 已正确 ignore 时误报。
+
+未排除时警告：
 
 ```text
 警告：产物 junit.json 位于工作区内且未被 .gitignore 排除。
@@ -2186,7 +2226,7 @@ v1.1 收敛为五个规则族。**每个 `(rule_family, subject_key)` 只输出�
 | 规则族 | subject | reason | 阶段 |
 |---|---|---|---|
 | `checkpoint_problem` | attempt | `missing_facts`、`binding_unresolved`、`semantic_failed`、`semantic_missing` | 一 / 二 |
-| `verification_problem` | criterion revision | 由 9.4 的选择算法唯一确定 | 一 |
+| `verification_problem` | (attempt, criterion revision) | 由 9.4 的选择算法唯一确定 | 一 |
 | `decision_required` | decision_key + context_hash | `pending` | 二 |
 | `attempt_problem` | attempt | `identity_budget_exceeded`、`assignment_conflict`、`unassigned`、`orphaned` | 一 / 二 |
 | `repository_problem` | repository | `git_scan_failed` | 一 |
@@ -2196,6 +2236,16 @@ v1.1 收敛为五个规则族。**每个 `(rule_family, subject_key)` 只输出�
 ```text
 attention_key = rule_family + subject_type + subject_id
 ```
+
+`verification_problem` 的 `subject_id` 必须同时含 attempt 与 criterion revision：
+
+```text
+verification_problem:criterion:<canonical_worktree_path>:<criterion_revision_id>
+```
+
+Verification 是针对**每个 worktree 的当前源码**计算的。同一个 Task 关联到两个 worktree 时，同一条 criterion 完全可能一边是 `stale_source`、另一边是 `failing_current`。只用 criterion revision 做 key，两个真实结论会共用一条，其中一个被族内收敛静默丢弃。
+
+同理，`verify` 执行后判断"该项是否已消除"时，必须按当前 worktree 与 criterion revision 精确匹配，不能只按 criterion key——否则会把别的 worktree 的结论当成本次执行的结果输出。
 
 `reason` 与 `context_hash` 是内容字段，不进入键。因此 `stale_source` 变为 `invalid_evidence` 时，更新的是同一条 Verification Attention，而不是产生两个独立事项。
 
@@ -2476,7 +2526,19 @@ suggested_action:
 每个 key 的持续时长 = 其消失时刻 - 其出现时刻
 ```
 
-`input_state_hash` 只标识输入，**不能单独证明某项是 Ghost Attention**。Ghost 判定仍需规则测试，或保存可复现的输入快照后重放。
+`input_state_hash` 必须覆盖本轮判定实际消费掉的全部输入：
+
+```text
+attempt 层    worktree、task 关联与来源、evaluation_availability、workspace_state_hash
+Checkpoint    覆盖当前 workspace_state_hash 的 Checkpoint
+criterion 层  criterion revision 与 sha、当前 Recipe revision
+Verification  该 criterion 的全部 run（id、kind、recipe、退出码、源码身份摘要）
+证据          所选 run 的 current_evidence_integrity
+```
+
+只放 attempt 层字段是不够的：`verify` 之后 attempt 层完全没变，哈希却必须变，否则"输入变化"与"相同输入产生不同输出"分不开——而区分这两者正是本字段存在的唯一理由。证据完整性也必须进入哈希：产物被删除时 attempt 与 run 行都没变，只有它会变。
+
+即便如此，`input_state_hash` 只标识输入，**不能单独证明某项是 Ghost Attention**。Ghost 判定仍需规则测试，或保存可复现的输入快照后重放。
 
 ## 14.6 不允许的 Attention
 
@@ -2605,7 +2667,7 @@ Claude 自身管理的 worktree 事件不能代表所有手工或其他工具创
 - Hook 脚本只做快速采集和排队；
 - 不阻塞主 Agent 的正常退出；
 - LLM 摘要调用独立执行；
-- 任何失败写入可观察记录；
+- 任何失败写入**可持久化**的诊断记录。只写 stderr 不够：Hook 的失败会随终端一起消失，而失败原因恰恰可能是数据库不可用，此时诊断也写不进数据库。因此失败记录落到独立的日志文件，并由 `doctor` 汇报；
 - 不把 transcript 格式当成稳定 API；
 - 适配器按 provider 版本测试。
 
@@ -2855,8 +2917,15 @@ And   attention_key 与此前的 verification_problem 相同，不新增第二�
 Given AC-2 revision 1 已验证
 When  创建 AC-2 revision 2
 Then  revision 1 证据不能验证 revision 2
-And   出现 verification_problem / stale_spec
+And   出现 verification_problem / no_recipe
+      （新 revision 尚未登记 Recipe；9.4 第 1 步先于 stale_spec 命中）
+When  为 revision 2 登记 Recipe
+Then  出现 verification_problem / stale_spec
+When  用新 Recipe 在当前源码上验证通过
+Then  AC-2 为 passing_current
 ```
+
+v1.2 的场景 5 要求修订后立即出现 `stale_spec`，与 9.4 的算法顺序矛盾：新 criterion revision 没有 Recipe，第 1 步就返回 `no_recipe`。按算法修正后更可行动——用户先要被告知"新规格还没有检查方式"，而不是"旧证据过期了"。
 
 ### 场景 6：证据完整性受损可见
 

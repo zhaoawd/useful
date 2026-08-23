@@ -77,6 +77,7 @@ export function runVerification(
   const files = [];
   let missingArtifacts = 0;
   for (const rel of artifacts) {
+    assertSafeArtifactPath(rel);
     const src = path.resolve(cwd, rel);
     try {
       const buf = fs.readFileSync(src);
@@ -97,12 +98,21 @@ export function runVerification(
 
   // 4.3 fail-visible：身份变了必须说清是什么变了。
   // 最常见的原因是 Recipe 声明的产物写在工作区内且未被 .gitignore 排除（9.2）。
+  // untracked 路径相对 worktree 根，而 artifacts 相对 Recipe 的 cwd，先统一
+  const artifactsFromRoot = artifacts.map((a) =>
+    path.relative(worktreePath, path.resolve(cwd, a)),
+  );
   const identityDrift = identityEqual
     ? null
-    : describeDrift(worktreePath, untrackedBefore, artifacts);
+    : describeDrift(worktreePath, untrackedBefore, artifactsFromRoot);
 
+  // 进程未启动或被信号终止：用 -1 占位。expected_exit_code 已在登记时禁止为负，
+  // 因此这两种情况永远不可能与期望值相等，不会被误判为通过。
+  const spawnFailed = !!proc.error;
+  const signal = proc.signal ?? null;
   const exitCode = proc.status === null || proc.status === undefined ? -1 : proc.status;
-  const captureIntegrity = !identityEqual || missingArtifacts > 0 ? "invalid" : "valid";
+  const captureIntegrity =
+    !identityEqual || missingArtifacts > 0 || spawnFailed || signal ? "invalid" : "valid";
 
   const envelope = {
     verification_id: verificationId,
@@ -119,11 +129,14 @@ export function runVerification(
       criterion_key: criterion.criterion_key,
       criterion_sha256: criterion.criterion_sha256,
     },
+    declared_artifacts: artifacts,
     execution: {
       command,
       cwd,
       expected_exit_code: expectedExitCode,
       exit_code: exitCode,
+      spawn_failed: spawnFailed,
+      signal,
       os: os.platform(),
       architecture: os.arch(),
       started_at: startedAt,
@@ -206,6 +219,7 @@ function describeDrift(worktreePath, untrackedBefore, artifacts) {
   const added = nowUntracked.filter((p) => !untrackedBefore.has(p));
   const removed = [...untrackedBefore].filter((p) => !nowUntracked.includes(p));
   const declared = new Set(artifacts.map((a) => a.replace(/^\.\//, "")));
+
   const addedAreDeclaredArtifacts =
     added.length > 0 && added.every((p) => declared.has(p));
   return {
@@ -217,6 +231,20 @@ function describeDrift(worktreePath, untrackedBefore, artifacts) {
         `处理：把 ${added.join(", ")} 加入 .gitignore 后重新 verify。`
       : "执行期间工作区内容发生了变化。处理：确认没有其他进程在改动该 worktree，然后重新 verify。",
   };
+}
+
+/**
+ * 产物路径必须落在执行目录内。
+ * 否则 `../../../board.sqlite` 一类的路径会逃出 evidence 目录，覆盖仓库数据库。
+ */
+export function assertSafeArtifactPath(rel) {
+  const p = String(rel);
+  if (path.isAbsolute(p)) {
+    throw new Error(`产物路径不能是绝对路径：${p}`);
+  }
+  if (p.split(/[/\\]/).includes("..")) {
+    throw new Error(`产物路径不能包含 ..：${p}`);
+  }
 }
 
 export function identityBudgetMessage(detail) {
