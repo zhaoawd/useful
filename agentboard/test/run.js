@@ -1,0 +1,435 @@
+import fs from "node:fs";
+import path from "node:path";
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { makeSandbox, cleanupAll, pick, reasonsOf } from "./harness.js";
+import { applyCrossFamilySuppression } from "../src/attention.js";
+
+const results = [];
+let failed = 0;
+
+function test(name, fn) {
+  try {
+    fn();
+    results.push(["PASS", name]);
+  } catch (e) {
+    failed += 1;
+    results.push(["FAIL", name, e]);
+  }
+}
+
+/** 一个已 init、已建 Task、已登记 Recipe 的沙箱。 */
+function ready(name, { expectExit = 0, command } = {}) {
+  const s = makeSandbox(name);
+  s.abOk(["init"]);
+  s.abOk([
+    "task",
+    "create",
+    "TASK-142",
+    "--goal",
+    "实现 Token 自动刷新",
+    "--ac",
+    "AC-2=同一用户的多个并发 401 请求只触发一次 Refresh 请求",
+  ]);
+  s.write("check.sh", command ?? "#!/bin/sh\nexit 0\n");
+  fs.chmodSync(path.join(s.repo, "check.sh"), 0o755);
+  s.git(["add", "-A"]);
+  s.git(["commit", "-qm", "add check"]);
+  s.abOk([
+    "recipe",
+    "create",
+    "--criterion",
+    "AC-2",
+    "--expect-exit",
+    String(expectExit),
+    "--",
+    "./check.sh",
+  ]);
+  return s;
+}
+
+// ---------------------------------------------------------------- 场景 1
+test("场景 1：missing_facts 可发现、可消除；阶段一不产生 semantic reason", () => {
+  const s = makeSandbox("s1");
+  s.abOk(["init"]);
+  s.abOk(["task", "create", "TASK-1", "--goal", "g", "--ac", "AC-1=某个可观察行为"]);
+
+  // 干净工作区且无活动：不应报缺失交接
+  assert.equal(pick(s.attention(), "checkpoint_problem").length, 0, "干净工作区不该报 missing_facts");
+
+  s.write("src.txt", "v2\n");
+  let items = s.attention();
+  assert.deepEqual(reasonsOf(items, "checkpoint_problem"), ["missing_facts"]);
+
+  s.abOk(["checkpoint"]);
+  items = s.attention();
+  assert.equal(pick(items, "checkpoint_problem").length, 0, "checkpoint 后该项必须消失");
+
+  // 阶段一 semantic_status 恒为 not_requested，不应出现任何 semantic reason
+  const all = s.attention().map((i) => i.reason);
+  assert.ok(!all.includes("semantic_failed") && !all.includes("semantic_missing"));
+
+  // 代码再变一次，该项应重新出现（覆盖关系只认相同 workspace_state_hash）
+  s.write("src.txt", "v3\n");
+  assert.deepEqual(reasonsOf(s.attention(), "checkpoint_problem"), ["missing_facts"]);
+});
+
+// ---------------------------------------------------------------- 场景 3
+test("场景 3：只有已批准的 Recipe 才能形成 passing_current", () => {
+  const s = makeSandbox("s3");
+  s.abOk(["init"]);
+  s.abOk(["task", "create", "TASK-142", "--goal", "g", "--ac", "AC-2=可观察行为"]);
+
+  // 未登记 Recipe
+  assert.deepEqual(reasonsOf(s.attention(), "verification_problem"), ["no_recipe"]);
+  const denied = s.ab(["verify", "--criterion", "AC-2"]);
+  assert.equal(denied.code, 1, "未登记 Recipe 时 verify 必须失败");
+  assert.match(denied.stderr, /recipe create/, "失败信息要给出登记命令");
+
+  // 临时命令必须显式 --ad-hoc，且不能形成 passing_current
+  s.write("check.sh", "#!/bin/sh\nexit 0\n");
+  fs.chmodSync(path.join(s.repo, "check.sh"), 0o755);
+  s.git(["add", "-A"]);
+  s.git(["commit", "-qm", "add check"]);
+  s.abOk(["recipe", "create", "--criterion", "AC-2", "--", "./check.sh"]);
+
+  const adhoc = s.abOk(["verify", "--criterion", "AC-2", "--ad-hoc", "--", "true"]);
+  assert.match(adhoc.stdout, /Derived result: ad_hoc_evidence/);
+  assert.doesNotMatch(adhoc.stdout, /Derived result: passing_current/);
+  assert.deepEqual(
+    reasonsOf(s.attention(), "verification_problem"),
+    ["no_evidence"],
+    "ad_hoc 证据不参与推导，verification_problem 不能消失",
+  );
+
+  // 走 Recipe 才能通过
+  const ok = s.abOk(["verify", "--criterion", "AC-2"]);
+  assert.match(ok.stdout, /passing_current/);
+  assert.equal(pick(s.attention(), "verification_problem").length, 0);
+});
+
+// ---------------------------------------------------------------- 场景 4
+test("场景 4：源码变化使验证过期，且不新增第二项", () => {
+  const s = ready("s4");
+  s.abOk(["verify", "--criterion", "AC-2"]);
+  assert.equal(pick(s.attention(), "verification_problem").length, 0);
+
+  s.write("src.txt", "changed\n");
+  const items = pick(s.attention(), "verification_problem");
+  assert.equal(items.length, 1, "同一 criterion 只能有一项");
+  assert.equal(items[0].reason, "stale_source");
+  assert.match(items[0].attention_key, /^verification_problem:criterion:/);
+
+  s.abOk(["verify", "--criterion", "AC-2"]);
+  assert.equal(pick(s.attention(), "verification_problem").length, 0);
+});
+
+// ---------------------------------------------------------------- 场景 5
+test("场景 5：规格变化使旧证据失效", () => {
+  const s = ready("s5");
+  s.abOk(["verify", "--criterion", "AC-2"]);
+  assert.equal(pick(s.attention(), "verification_problem").length, 0);
+
+  s.abOk(["task", "revise", "TASK-142", "--ac", "AC-2=修订后的可观察行为"]);
+  const items = pick(s.attention(), "verification_problem");
+  assert.equal(items.length, 1);
+  assert.equal(items[0].reason, "no_recipe", "新 revision 尚未登记 Recipe");
+
+  // 为新 revision 登记 Recipe 后，旧 revision 的通过记录表现为 stale_spec
+  s.abOk(["recipe", "create", "--criterion", "AC-2", "--", "./check.sh"]);
+  const after = pick(s.attention(), "verification_problem");
+  assert.equal(after.length, 1);
+  assert.equal(after[0].reason, "stale_spec");
+
+  s.abOk(["verify", "--criterion", "AC-2"]);
+  assert.equal(pick(s.attention(), "verification_problem").length, 0);
+});
+
+// ---------------------------------------------------------------- 场景 6
+test("场景 6：证据完整性受损可见（读动态校验，而非 capture 字段）", () => {
+  const s = ready("s6");
+  const out = s.abOk(["verify", "--criterion", "AC-2"]).stdout;
+  assert.match(out, /capture\): valid/);
+  const id = out.match(/Verification (\S+)/)[1];
+  assert.equal(pick(s.attention(), "verification_problem").length, 0);
+
+  fs.rmSync(path.join(s.evidencePathFor(id), "stdout.log"));
+  const items = pick(s.attention(), "verification_problem");
+  assert.equal(items.length, 1, "同一 criterion 不能同时出现 invalid_evidence 与其他 reason");
+  assert.equal(items[0].reason, "invalid_evidence");
+  assert.ok(items[0].why.missing_or_mismatched_files.some((f) => f.path === "stdout.log"));
+});
+
+// ---------------------------------------------------------------- 场景 7
+test("场景 7：未关联现场可见；关联冲突可纠正且不改写历史", () => {
+  const s = makeSandbox("s7");
+  s.abOk(["init"]);
+
+  // 主现场：目录名与分支名都匹配不到任何 Task，且有代码活动 → unassigned
+  s.write("src.txt", "dirty\n");
+  const mine = (subject) => subject.worktree_path === s.repoReal;
+  assert.deepEqual(
+    pick(s.attention(), "attempt_problem", mine).map((i) => i.reason),
+    ["unassigned"],
+  );
+
+  s.abOk(["task", "create", "TASK-100", "--goal", "g", "--ac", "AC-1=行为"]);
+  s.abOk(["task", "create", "TASK-200", "--goal", "g", "--ac", "AC-1=行为"]);
+
+  // 新建 worktree：目录名匹配 TASK-200，分支名不匹配任何 Task
+  //   → 唯一候选来自目录名，assignment_source = exact_directory_task_id（优先级 4）
+  const wt = s.addWorktree("TASK-200", "feature/x");
+  const atWt = (subject) => subject.worktree_path === wt.path;
+  let items = pick(s.attention(), "attempt_problem", atWt);
+  assert.equal(items.length, 0, "唯一精确匹配应当自动关联，不报问题");
+  assert.equal(s.attemptRow(wt.path).assignment_source, "exact_directory_task_id");
+
+  // 在该 worktree 切到指向另一个 Task 的分支
+  //   → exact_branch_task_id（优先级 3）高于当前来源，构成冲突
+  s.git(["checkout", "-q", "-b", "agent/TASK-100-refresh"], wt.path);
+  items = pick(s.attention(), "attempt_problem", atWt);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].reason, "assignment_conflict");
+  assert.equal(items[0].why.current_task_id, "TASK-200");
+  assert.equal(items[0].why.current_assignment_source, "exact_directory_task_id");
+  assert.equal(items[0].why.candidate_task_id, "TASK-100");
+  assert.equal(items[0].why.candidate_assignment_source, "exact_branch_task_id");
+
+  // 冲突期间生成的 Checkpoint 绑定的是当时的 task_id
+  s.abOk(["checkpoint"], { cwd: wt.path });
+  const cpBefore = s.checkpointsOf(wt.path);
+  assert.equal(cpBefore.length, 1);
+  assert.equal(cpBefore[0].task_id, "TASK-200");
+
+  // 显式纠正
+  s.abOk(["task", "assign", "TASK-100", "--worktree", wt.path, "--reason", "correction"]);
+  assert.equal(
+    pick(s.attention(), "attempt_problem", atWt).length,
+    0,
+    "显式纠正后冲突必须消失",
+  );
+  assert.equal(s.attemptRow(wt.path).assignment_source, "explicit");
+
+  // 历史 Checkpoint 不被改写
+  const cpAfter = s.checkpointsOf(wt.path);
+  assert.equal(cpAfter[0].checkpoint_id, cpBefore[0].checkpoint_id);
+  assert.equal(cpAfter[0].task_id, "TASK-200", "纠正当前关联不得改写历史 Checkpoint");
+  assert.equal(cpAfter[0].task_revision_id, cpBefore[0].task_revision_id);
+});
+
+// ---------------------------------------------------------------- 场景 8
+test("场景 8：不产生幽灵项；同一族同一 subject 只输出一项", () => {
+  const s = ready("s8");
+  s.write("src.txt", "dirty\n");
+  const items = s.attention();
+  const keys = items.map((i) => i.attention_key);
+  assert.equal(new Set(keys).size, keys.length, "attention_key 必须唯一");
+
+  s.abOk(["checkpoint"]);
+  s.abOk(["verify", "--criterion", "AC-2"]);
+  assert.equal(s.attention().length, 0, "底层问题解决后 Queue 必须清空");
+});
+
+// ---------------------------------------------------------------- 场景 9
+test("场景 9：身份计算超限时失败可见，并抑制下游项", () => {
+  const s = ready("s9");
+  s.abOk(["verify", "--criterion", "AC-2"]);
+  s.setBudget({ max_untracked_files: 1, max_untracked_total_bytes: 16 });
+
+  s.write("build/big1.bin", "x".repeat(1024));
+  s.write("build/big2.bin", "y".repeat(1024));
+
+  const items = s.attention();
+  const reasons = items.map((i) => i.reason);
+  assert.ok(reasons.includes("identity_budget_exceeded"), "必须显示真正的原因");
+  assert.ok(!reasons.includes("missing_facts"), "身份不可用时不得报 missing_facts");
+  assert.ok(!reasons.includes("stale_source"), "身份不可用时不得报 stale_source");
+
+  const budgetItem = items.find((i) => i.reason === "identity_budget_exceeded");
+  assert.equal(budgetItem.severity, "P0");
+  assert.ok(budgetItem.why.observed_bytes > budgetItem.why.limit_bytes || budgetItem.why.observed_files > budgetItem.why.limit_files);
+  assert.ok(budgetItem.suggested_action.procedure, "无单一命令时必须给出 procedure");
+
+  // checkpoint 仍可保存 facts，但不得宣称覆盖工作区身份
+  const cp = s.abOk(["checkpoint"]).stdout;
+  assert.match(cp, /Facts: succeeded/);
+  assert.match(cp, /Workspace identity: unavailable/);
+
+  // verify 必须中止，不得生成截断身份
+  const denied = s.ab(["verify", "--criterion", "AC-2"]);
+  assert.equal(denied.code, 1);
+  assert.match(denied.stderr, /身份计算预算/);
+
+  // 加入 .gitignore 后恢复
+  s.write(".gitignore", "build/\n");
+  const recovered = s.attention().map((i) => i.reason);
+  assert.ok(!recovered.includes("identity_budget_exceeded"));
+});
+
+// ---------------------------------------------------------------- 场景 10
+test("场景 10：历史失败与历史损坏不支配当前状态", () => {
+  // 先失败后成功
+  const s = ready("s10a", { command: "#!/bin/sh\nexit 1\n" });
+  s.abOk(["verify", "--criterion", "AC-2"]);
+  let items = pick(s.attention(), "verification_problem");
+  assert.equal(items[0].reason, "failing_current");
+
+  s.write("check.sh", "#!/bin/sh\nexit 0\n");
+  fs.chmodSync(path.join(s.repo, "check.sh"), 0o755);
+  s.abOk(["verify", "--criterion", "AC-2"]);
+  assert.equal(
+    pick(s.attention(), "verification_problem").length,
+    0,
+    "第二次成功后，历史 failing 不得继续支配当前状态",
+  );
+
+  // 先损坏后重建
+  const t = ready("s10b");
+  const id = t.abOk(["verify", "--criterion", "AC-2"]).stdout.match(/Verification (\S+)/)[1];
+  fs.rmSync(path.join(t.evidencePathFor(id), "stdout.log"));
+  assert.equal(pick(t.attention(), "verification_problem")[0].reason, "invalid_evidence");
+
+  t.abOk(["verify", "--criterion", "AC-2"]);
+  assert.equal(
+    pick(t.attention(), "verification_problem").length,
+    0,
+    "重新执行有效 Verification 后，历史损坏记录不得继续支配当前状态",
+  );
+});
+
+// ---------------------------------------------------------------- 场景 11
+test("场景 11：Recipe 更新使旧证据退出当前判定", () => {
+  const s = ready("s11");
+  s.abOk(["verify", "--criterion", "AC-2"]);
+  assert.equal(pick(s.attention(), "verification_problem").length, 0);
+
+  s.abOk(["recipe", "create", "--criterion", "AC-2", "--", "./check.sh", "--again"]);
+  const items = pick(s.attention(), "verification_problem");
+  assert.equal(items.length, 1);
+  assert.equal(items[0].reason, "no_evidence", "换版后回到 no_evidence，不引入 stale_recipe");
+  assert.ok(!items.some((i) => i.reason === "stale_recipe"));
+
+  s.abOk(["verify", "--criterion", "AC-2"]);
+  assert.equal(pick(s.attention(), "verification_problem").length, 0);
+});
+
+// ---------------------------------------------------------------- 场景 12
+test("场景 12：Git 扫描失败时只显示原因", () => {
+  const s = ready("s12");
+  s.write("src.txt", "dirty\n");
+  assert.ok(s.attention().length > 0);
+
+  // 把 .git 换成损坏内容，使所有 git 命令失败
+  fs.rmSync(path.join(s.repo, ".git"), { recursive: true, force: true });
+  fs.writeFileSync(path.join(s.repo, ".git"), "gitdir: /nonexistent\n");
+
+  const broken = s.ab(["status", "--json"]);
+  assert.notEqual(broken.code, 0, "整个仓库不可解析时命令应显式失败，而不是假装正常");
+  assert.match(broken.stderr, /git/i);
+});
+
+test("产物未被 .gitignore 排除时，失败原因必须可见并可处理", () => {
+  const s = makeSandbox("artifact");
+  s.abOk(["init"]);
+  s.abOk(["task", "create", "TASK-142", "--goal", "g", "--ac", "AC-2=可观察行为"]);
+  s.write("check.sh", "#!/bin/sh\necho ok\nprintf '{}' > junit.json\nexit 0\n");
+  fs.chmodSync(path.join(s.repo, "check.sh"), 0o755);
+  s.git(["add", "-A"]);
+  s.git(["commit", "-qm", "add check"]);
+
+  // 登记时就应当警告：产物在工作区内且未被 ignore
+  const created = s.abOk([
+    "recipe", "create", "--criterion", "AC-2", "--artifact", "junit.json", "--", "./check.sh",
+  ]);
+  assert.match(created.stderr, /未被 \.gitignore 排除/);
+
+  // 执行后身份改变，证据判为 invalid，且必须说清是哪个文件、怎么处理
+  const run = s.abOk(["verify", "--criterion", "AC-2"]);
+  assert.match(run.stdout, /Identity equal before\/after: false/);
+  assert.match(run.stdout, /junit\.json/);
+  assert.match(run.stdout, /\.gitignore/);
+
+  // 这次 run 把自己搞失效了，因此不会被 9.4 第 2 步选中，reason 仍是 no_evidence；
+  // 但必须说清“执行过、为什么没用、怎么处理”，否则用户会反复重跑同一条 verify。
+  const items = pick(s.attention(), "verification_problem");
+  assert.equal(items.length, 1);
+  assert.equal(items[0].reason, "no_evidence");
+  const rejected = items[0].why.last_run_rejected;
+  assert.equal(rejected.reason, "identity_changed_during_run");
+  assert.equal(rejected.identity_drift.caused_by_declared_artifacts, true);
+  assert.deepEqual(rejected.identity_drift.added_untracked, ["junit.json"]);
+  assert.match(items[0].suggested_action.procedure, /\.gitignore/);
+
+  // 按提示处理后应当通过
+  s.write(".gitignore", "junit.json\n");
+  s.git(["add", "-A"]);
+  s.git(["commit", "-qm", "ignore artifact"]);
+  s.abOk(["verify", "--criterion", "AC-2"]);
+  assert.equal(pick(s.attention(), "verification_problem").length, 0);
+});
+
+test("跨族抑制表（14.2）", () => {
+  const mk = (family, reason, worktree = "/w") => ({
+    rule_family: family,
+    reason,
+    subject: { worktree_path: worktree },
+  });
+
+  const withGitFail = applyCrossFamilySuppression([
+    mk("repository_problem", "git_scan_failed", null),
+    mk("checkpoint_problem", "missing_facts"),
+    mk("verification_problem", "stale_source"),
+    mk("attempt_problem", "unassigned"),
+    mk("attempt_problem", "assignment_conflict"),
+  ]);
+  assert.deepEqual(
+    withGitFail.map((i) => i.reason).sort(),
+    ["assignment_conflict", "git_scan_failed"],
+    "git_scan_failed 抑制其余全部，assignment_conflict 除外",
+  );
+
+  const withBudget = applyCrossFamilySuppression([
+    mk("attempt_problem", "identity_budget_exceeded"),
+    mk("checkpoint_problem", "missing_facts"),
+    mk("verification_problem", "stale_source"),
+    mk("verification_problem", "invalid_evidence"),
+    mk("attempt_problem", "assignment_conflict"),
+    mk("checkpoint_problem", "missing_facts", "/other"),
+  ]);
+  assert.deepEqual(
+    withBudget.map((i) => i.reason).sort(),
+    ["assignment_conflict", "identity_budget_exceeded", "invalid_evidence", "missing_facts"],
+    "预算超限只抑制同一 attempt，且不抑制 invalid_evidence",
+  );
+});
+
+test("Attention 观测只在输出变化时写入（14.5）", () => {
+  const s = ready("obs");
+  const countObs = () => {
+    const repoIds = fs.readdirSync(path.join(s.home, "repos"));
+    const dbFile = path.join(s.home, "repos", repoIds[0], "board.sqlite");
+    const db = new DatabaseSync(dbFile);
+    const n = db.prepare("SELECT COUNT(*) AS n FROM attention_observations").get().n;
+    db.close();
+    return n;
+  };
+  s.attention();
+  const a = countObs();
+  s.attention();
+  s.attention();
+  assert.equal(countObs(), a, "输出未变化时不得写入新观测");
+  s.write("src.txt", "changed\n");
+  s.attention();
+  assert.ok(countObs() > a, "输出变化时必须写入观测");
+});
+
+// ---------------------------------------------------------------- 汇总
+for (const [state, name, err] of results) {
+  process.stdout.write(`${state}  ${name}\n`);
+  if (err) {
+    process.stdout.write(`      ${String(err.message).split("\n").join("\n      ")}\n`);
+  }
+}
+cleanupAll();
+process.stdout.write(`\n${results.length - failed}/${results.length} 通过\n`);
+process.exit(failed ? 1 : 0);

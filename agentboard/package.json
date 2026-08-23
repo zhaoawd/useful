@@ -1,0 +1,14 @@
+{
+  "name": "agentboard",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "阶段一：Git 事实 + facts-only Checkpoint + 已批准 Recipe 的 Verification + Attention Queue",
+  "bin": { "agentboard": "./bin/agentboard" },
+  "scripts": {
+    "test": "node test/run.js"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

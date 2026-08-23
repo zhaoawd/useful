@@ -1,0 +1,140 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
+
+export const BIN = path.resolve(fileURLToPath(new URL("../bin/agentboard", import.meta.url)));
+
+const created = [];
+
+export function makeSandbox(name) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), `agentboard-${name}-`));
+  created.push(root);
+  const home = path.join(root, "home");
+  const repo = path.join(root, "repo");
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(repo, { recursive: true });
+
+  const env = { ...process.env, AGENTBOARD_HOME: home, GIT_CONFIG_GLOBAL: "/dev/null" };
+
+  const git = (args, cwd = repo) => {
+    const r = spawnSync("git", args, { cwd, encoding: "utf8", env });
+    if (r.status !== 0) throw new Error(`git ${args.join(" ")}\n${r.stderr}`);
+    return r.stdout;
+  };
+
+  git(["init", "-q", "-b", "main", "."]);
+  git(["config", "user.email", "t@example.com"]);
+  git(["config", "user.name", "Test"]);
+  fs.writeFileSync(path.join(repo, "src.txt"), "v1\n");
+  git(["add", "-A"]);
+  git(["commit", "-qm", "init"]);
+
+  const ab = (args, opts = {}) => {
+    const r = spawnSync(process.execPath, [BIN, ...args], {
+      cwd: opts.cwd ?? repo,
+      encoding: "utf8",
+      env,
+      input: opts.input ?? "",
+    });
+    return { code: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
+  };
+
+  /** 断言命令成功；失败时把 stderr 一并抛出，避免测试里只看到一个 code。 */
+  const abOk = (args, opts) => {
+    const r = ab(args, opts);
+    if (r.code !== 0) {
+      throw new Error(`agentboard ${args.join(" ")} 期望成功，实际 code=${r.code}\n${r.stderr}${r.stdout}`);
+    }
+    return r;
+  };
+
+  const attention = () => JSON.parse(abOk(["status", "--json"]).stdout).attention;
+
+  const write = (rel, content) => {
+    const p = path.join(repo, rel);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, content);
+  };
+
+  const setBudget = (budget) => {
+    const repoIds = fs.readdirSync(path.join(home, "repos"));
+    const cfg = path.join(home, "repos", repoIds[0], "config.json");
+    fs.writeFileSync(cfg, `${JSON.stringify({ identity_budget: budget }, null, 2)}\n`);
+  };
+
+  const evidencePathFor = (verificationId) => {
+    const repoIds = fs.readdirSync(path.join(home, "repos"));
+    return path.join(home, "repos", repoIds[0], "evidence", verificationId);
+  };
+
+  const dbFile = () => {
+    const repoIds = fs.readdirSync(path.join(home, "repos"));
+    return path.join(home, "repos", repoIds[0], "board.sqlite");
+  };
+
+  const query = (sql, ...params) => {
+    const db = new DatabaseSync(dbFile());
+    try {
+      return db.prepare(sql).all(...params);
+    } finally {
+      db.close();
+    }
+  };
+
+  const attemptRow = (worktreePath) =>
+    query("SELECT * FROM attempts WHERE worktree_path = ?", worktreePath)[0];
+
+  const checkpointsOf = (worktreePath) =>
+    query(
+      "SELECT * FROM checkpoints WHERE worktree_path = ? ORDER BY created_at",
+      worktreePath,
+    );
+
+  /** 新建 linked worktree。目录名与分支名分别参与 7.3 的自动关联。 */
+  const addWorktree = (dirName, branch) => {
+    const wtPath = path.join(root, dirName);
+    git(["worktree", "add", "-q", "-b", branch, wtPath]);
+    return { path: fs.realpathSync(wtPath), branch };
+  };
+
+  return {
+    root,
+    home,
+    repo,
+    repoReal: fs.realpathSync(repo),
+    env,
+    git,
+    ab,
+    abOk,
+    attention,
+    write,
+    setBudget,
+    evidencePathFor,
+    query,
+    attemptRow,
+    checkpointsOf,
+    addWorktree,
+  };
+}
+
+export function cleanupAll() {
+  for (const dir of created) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      /* 留在临时目录里也无妨 */
+    }
+  }
+}
+
+/** 从 status --json 中取某个规则族的项，供断言使用。 */
+export function pick(items, family, subjectFilter = () => true) {
+  return items.filter((i) => i.rule_family === family && subjectFilter(i.subject));
+}
+
+export function reasonsOf(items, family) {
+  return pick(items, family).map((i) => i.reason).sort();
+}

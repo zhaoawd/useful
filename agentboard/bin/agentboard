@@ -1,0 +1,17 @@
+#!/usr/bin/env node
+import { main } from "../src/cli.js";
+
+// node:sqlite 在 Node 22 上是 experimental，只屏蔽它这一条警告
+process.on("warning", (w) => {
+  if (w.name === "ExperimentalWarning" && /SQLite/i.test(w.message)) return;
+  process.emitWarning(w);
+});
+
+main(process.argv.slice(2)).then(
+  (code) => process.exit(code ?? 0),
+  (err) => {
+    process.stderr.write(`agentboard: ${err?.message ?? err}\n`);
+    if (process.env.AGENTBOARD_DEBUG) process.stderr.write(`${err?.stack ?? ""}\n`);
+    process.exit(1);
+  },
+);

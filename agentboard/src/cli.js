@@ -1,0 +1,378 @@
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import { openDb } from "./db.js";
+import { repoDir, configPath, canonicalPath } from "./paths.js";
+import { resolveRepo, currentWorktree, scanWorktrees, getAttempt, upsertAttempt } from "./repo.js";
+import { nowIso } from "./ids.js";
+import { createTask, reviseTask, latestRevision, criteriaOf, currentCriterion } from "./tasks.js";
+import { createRecipe } from "./recipes.js";
+import { createCheckpoint } from "./checkpoint.js";
+import { runVerification } from "./verify.js";
+import { renderStatus } from "./status.js";
+import { computeAttention } from "./attention.js";
+import { runDoctor } from "./doctor.js";
+import { ignoredPaths } from "./git.js";
+import { handleHookEvent, installHooks } from "./hooks.js";
+
+const USAGE = `agentboard — 阶段一（facts-only Checkpoint + 已批准 Recipe 的 Verification + Attention Queue）
+
+日常主命令：
+  agentboard checkpoint [--provider P] [--session S]
+  agentboard verify --criterion <KEY> [--task <ID>] [--ad-hoc -- <命令>]
+  agentboard status [--all] [--json]
+
+设置命令：
+  agentboard init [--install-hooks]
+  agentboard task create <ID> --goal <目标> [--base <分支>] [--ac <KEY>=<可观察行为> ...]
+  agentboard task revise <ID> [--goal <目标>] [--ac <KEY>=<行为> ...]
+  agentboard task assign <ID> [--worktree <路径>] [--reason <理由>]
+  agentboard recipe create --criterion <KEY> [--task <ID>] [--cwd <目录>]
+                           [--expect-exit <N>] [--artifact <路径> ...] -- <验证命令>
+  agentboard doctor [--identity-budget]
+
+阶段二命令（report / decide / Claim / Decision）尚未实现，见规格第 6.3 节。
+`;
+
+function parseArgs(argv) {
+  const flags = {};
+  const positional = [];
+  const repeatable = { ac: [], artifact: [] };
+  let rest = null;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--") {
+      rest = argv.slice(i + 1);
+      break;
+    }
+    if (a.startsWith("--")) {
+      const name = a.slice(2);
+      if (name === "ac" || name === "artifact") {
+        repeatable[name].push(argv[++i]);
+        continue;
+      }
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith("--")) flags[name] = true;
+      else flags[name] = argv[++i];
+      continue;
+    }
+    positional.push(a);
+  }
+  return { flags, positional, rest, ac: repeatable.ac, artifacts: repeatable.artifact };
+}
+
+function need(flags, name, hint) {
+  const v = flags[name];
+  if (v === undefined || v === true) throw new Error(`缺少 --${name}${hint ? `（${hint}）` : ""}`);
+  return String(v);
+}
+
+function parseAcceptance(entries) {
+  return entries.map((raw) => {
+    const at = String(raw).indexOf("=");
+    if (at <= 0) {
+      throw new Error(`--ac 需要 <KEY>=<可观察行为> 的形式，收到：${raw}`);
+    }
+    return { key: raw.slice(0, at).trim(), behavior: raw.slice(at + 1).trim() };
+  });
+}
+
+function ctx(cwd, { create = false } = {}) {
+  const { repoId, gitCommonDir } = resolveRepo(cwd);
+  const db = openDb(repoId, { create });
+  return { repoId, gitCommonDir, db, worktree: currentWorktree(cwd) };
+}
+
+/** 解析 --criterion：定位到当前 Task Spec Revision 下的该 criterion。 */
+function resolveCriterion(db, repoId, worktree, flags) {
+  const key = need(flags, "criterion", "验收标准 key，例如 AC-2");
+  let taskId = flags.task && flags.task !== true ? String(flags.task) : null;
+  if (!taskId) {
+    const attempt = getAttempt(db, repoId, worktree);
+    taskId = attempt?.task_id ?? null;
+  }
+  if (!taskId) {
+    throw new Error(
+      `当前 worktree 未关联 Task，无法定位 ${key}。\n` +
+        `处理：agentboard task assign <task_id> --worktree ${worktree}`,
+    );
+  }
+  const criterion = currentCriterion(db, taskId, key);
+  if (!criterion) {
+    const rev = latestRevision(db, taskId);
+    const keys = rev ? criteriaOf(db, rev.revision_id).map((c) => c.criterion_key) : [];
+    throw new Error(
+      `Task ${taskId} 的当前规格中没有 ${key}。已有：${keys.join(", ") || "(无)"}`,
+    );
+  }
+  return { taskId, criterion };
+}
+
+export async function main(argv) {
+  const { flags, positional, rest, ac, artifacts } = parseArgs(argv);
+  const cwd = process.cwd();
+  const cmd = positional[0];
+  const sub = positional[1];
+
+  if (!cmd || flags.help || cmd === "help") {
+    process.stdout.write(USAGE);
+    return 0;
+  }
+
+  switch (cmd) {
+    case "init":
+      return cmdInit(cwd, flags);
+    case "task":
+      if (sub === "create") return cmdTaskCreate(cwd, positional[2], flags, ac);
+      if (sub === "revise") return cmdTaskRevise(cwd, positional[2], flags, ac);
+      if (sub === "assign") return cmdTaskAssign(cwd, positional[2], flags);
+      throw new Error("用法：agentboard task <create|revise|assign>");
+    case "recipe":
+      if (sub === "create") return cmdRecipeCreate(cwd, flags, artifacts, rest);
+      throw new Error("用法：agentboard recipe create --criterion <KEY> -- <验证命令>");
+    case "checkpoint":
+      return cmdCheckpoint(cwd, flags);
+    case "verify":
+      return cmdVerify(cwd, flags, rest);
+    case "status":
+      return cmdStatus(cwd, flags);
+    case "doctor":
+      return cmdDoctor(cwd, flags);
+    case "hook":
+      return handleHookEvent(cwd, sub, flags);
+    default:
+      throw new Error(`未知命令：${cmd}\n\n${USAGE}`);
+  }
+}
+
+function cmdInit(cwd, flags) {
+  const { repoId, gitCommonDir } = resolveRepo(cwd);
+  fs.mkdirSync(repoDir(repoId), { recursive: true });
+  const db = openDb(repoId, { create: true });
+  const existing = db.prepare("SELECT 1 FROM repositories WHERE repo_id = ?").get(repoId);
+  if (!existing) {
+    db.prepare(
+      "INSERT INTO repositories (repo_id, git_common_dir, created_at) VALUES (?, ?, ?)",
+    ).run(repoId, gitCommonDir, nowIso());
+  }
+  if (!fs.existsSync(configPath(repoId))) {
+    fs.writeFileSync(
+      configPath(repoId),
+      `${JSON.stringify({ identity_budget: {} }, null, 2)}\n`,
+    );
+  }
+  scanWorktrees(db, repoId, cwd);
+  process.stdout.write(
+    `已初始化 repo ${repoId.slice(0, 12)}\n` +
+      `  git common dir: ${gitCommonDir}\n` +
+      `  数据目录: ${repoDir(repoId)}\n`,
+  );
+  if (flags["install-hooks"]) {
+    const installed = installHooks(cwd, flags.provider === true ? undefined : flags.provider);
+    process.stdout.write(`  已安装 Hook: ${installed.provider} → ${installed.settingsPath}\n`);
+    process.stdout.write("  阶段一只启用 Stop / SessionEnd，且不调用 LLM。\n");
+  }
+  return 0;
+}
+
+function cmdTaskCreate(cwd, taskId, flags, ac) {
+  if (!taskId) throw new Error("用法：agentboard task create <TASK-ID> --goal <目标>");
+  const { db, repoId, worktree } = ctx(cwd);
+  const acceptance = parseAcceptance(ac);
+  if (!acceptance.length) {
+    throw new Error(
+      "至少需要一条验收标准。\n" +
+        "验收标准必须描述可观察行为（5.4），例如：\n" +
+        '  --ac "AC-2=同一用户的多个并发 401 请求只触发一次 Refresh 请求"',
+    );
+  }
+  createTask(db, repoId, worktree, {
+    taskId,
+    goal: need(flags, "goal"),
+    baseBranch: flags.base === true ? null : flags.base ?? null,
+    acceptance,
+  });
+  process.stdout.write(
+    `Task ${taskId} 已创建（revision 1），关联到 ${worktree}\n` +
+      acceptance.map((a) => `  ${a.key}: ${a.behavior}\n`).join("") +
+      `\n下一步：为每条验收标准登记验证方式\n` +
+      acceptance
+        .map((a) => `  agentboard recipe create --criterion ${a.key} -- <验证命令>\n`)
+        .join(""),
+  );
+  return 0;
+}
+
+function cmdTaskRevise(cwd, taskId, flags, ac) {
+  if (!taskId) throw new Error("用法：agentboard task revise <TASK-ID>");
+  const { db } = ctx(cwd);
+  const revisionId = reviseTask(db, taskId, {
+    goal: flags.goal === true ? undefined : flags.goal,
+    baseBranch: flags.base === true ? undefined : flags.base,
+    acceptance: ac.length ? parseAcceptance(ac) : undefined,
+  });
+  const rev = latestRevision(db, taskId);
+  process.stdout.write(
+    `Task ${taskId} 已修订为 revision ${rev.revision_number}（${revisionId}）\n` +
+      "旧 revision 的证据不再验证新 revision，相关 criterion 会显示 stale_spec 或 no_recipe。\n",
+  );
+  return 0;
+}
+
+function cmdTaskAssign(cwd, taskId, flags) {
+  if (!taskId) throw new Error("用法：agentboard task assign <TASK-ID> [--worktree <路径>]");
+  const { db, repoId, worktree } = ctx(cwd);
+  const target = flags.worktree && flags.worktree !== true ? canonicalPath(String(flags.worktree)) : worktree;
+  if (!db.prepare("SELECT 1 FROM tasks WHERE task_id = ?").get(taskId)) {
+    throw new Error(`Task ${taskId} 不存在。`);
+  }
+  const reason = flags.reason && flags.reason !== true ? String(flags.reason) : "explicit";
+  upsertAttempt(db, repoId, target, {
+    task_id: taskId,
+    assignment_source: "explicit",
+    assignment_evidence: `assigned by user (${reason})`,
+  });
+  process.stdout.write(
+    `${target} 已显式关联到 ${taskId}\n` +
+      "历史 Checkpoint 已绑定各自的 task_id / task_revision_id，不受本次纠正影响。\n",
+  );
+  return 0;
+}
+
+function cmdRecipeCreate(cwd, flags, artifacts, rest) {
+  const { db, repoId, worktree } = ctx(cwd);
+  if (!rest || !rest.length) {
+    throw new Error("需要在 -- 之后给出验证命令，例如：-- npm test -- auth-refresh");
+  }
+  const { taskId, criterion } = resolveCriterion(db, repoId, worktree, flags);
+  const expect = flags["expect-exit"] === undefined || flags["expect-exit"] === true
+    ? 0
+    : Number(flags["expect-exit"]);
+  if (!Number.isInteger(expect)) throw new Error("--expect-exit 必须是整数");
+  // 提前拦截 9.2 的常见陷阱：产物写在工作区内且未被 .gitignore 排除，
+  // 会让每次执行都改变源码身份，证据永远判为 invalid。
+  const notIgnored = artifacts.length ? unignoredArtifacts(worktree, artifacts) : [];
+
+  const out = createRecipe(db, criterion.criterion_revision_id, {
+    command: rest,
+    cwd: flags.cwd === true ? "." : flags.cwd ?? ".",
+    expectedExitCode: expect,
+    artifacts,
+    approvedBy: process.env.USER || os.userInfo().username || "unknown",
+  });
+  process.stdout.write(
+    `Recipe ${out.recipe_revision_id}（revision ${out.revision_number}）已登记\n` +
+      `  ${taskId} / ${criterion.criterion_key}\n` +
+      `  命令: ${rest.join(" ")}\n` +
+      `  期望退出码: ${expect}\n` +
+      (out.revision_number > 1
+        ? "  旧 Recipe 的成功记录已退出当前判定，需要用新 Recipe 重新验证。\n"
+        : ""),
+  );
+  if (notIgnored.length) {
+    process.stderr.write(
+      `\n警告：产物 ${notIgnored.join(", ")} 位于工作区内且未被 .gitignore 排除。\n` +
+        "执行验证会新增未跟踪文件，从而改变源码身份，证据将被判为 invalid_evidence。\n" +
+        `处理：把它们加入 .gitignore 后再执行 verify。\n`,
+    );
+  }
+  return 0;
+}
+
+function unignoredArtifacts(worktree, artifacts) {
+  const rels = artifacts.map((a) => String(a).replace(/^\.\//, ""));
+  const ignored = ignoredPaths(worktree, rels);
+  return rels.filter((r) => !ignored.has(r));
+}
+
+function cmdCheckpoint(cwd, flags) {
+  const { db, repoId, worktree } = ctx(cwd);
+  const r = createCheckpoint(db, repoId, worktree, {
+    provider: flags.provider === true ? null : flags.provider ?? null,
+    sessionId: flags.session === true ? null : flags.session ?? null,
+  });
+  const lines = [`Checkpoint ${r.checkpoint_id} recorded`];
+  lines.push(
+    `Task: ${r.task_id ?? "UNASSIGNED"}${r.task_revision_number ? ` (rev ${r.task_revision_number})` : ""}`,
+  );
+  if (r.facts_status === "succeeded") {
+    if (r.workspace_state_hash) {
+      lines.push(
+        `Workspace: ${(r.facts.head_sha ?? "(no head)").slice(0, 7)}` +
+          (r.facts.dirty ? ` + dirty(${r.facts.changed_files.length} files)` : " clean"),
+      );
+      lines.push(`Facts: succeeded  state=${r.workspace_state_hash.slice(0, 12)}`);
+    } else {
+      lines.push("Facts: succeeded");
+      lines.push("Workspace identity: unavailable (untracked_budget_exceeded)");
+      lines.push("Attention rule output: attempt_problem / identity_budget_exceeded");
+    }
+  } else {
+    lines.push(`Facts: FAILED (${r.facts_error})`);
+    lines.push("Attention rule output: repository_problem / git_scan_failed");
+  }
+  lines.push("Semantic: not requested (phase 1)");
+  process.stdout.write(`${lines.join("\n")}\n`);
+  return r.facts_status === "succeeded" ? 0 : 1;
+}
+
+function cmdVerify(cwd, flags, rest) {
+  const { db, repoId, worktree } = ctx(cwd);
+  const { criterion } = resolveCriterion(db, repoId, worktree, flags);
+  const adHoc = flags["ad-hoc"] === true;
+  if (adHoc && (!rest || !rest.length)) {
+    throw new Error("--ad-hoc 需要在 -- 之后给出命令");
+  }
+  if (!adHoc && rest && rest.length) {
+    throw new Error(
+      "verify 只执行已登记的 Recipe。临时命令请显式加 --ad-hoc，\n" +
+        "它只产生 ad_hoc 证据，不参与 acceptance 推导（7.6）。",
+    );
+  }
+  const r = runVerification(db, repoId, worktree, criterion, { adHoc, adHocCommand: rest });
+
+  const evalNow = computeAttention(db, repoId, cwd);
+  const stillOpen = evalNow.items.find(
+    (i) => i.rule_family === "verification_problem" && i.subject.criterion_key === criterion.criterion_key,
+  );
+
+  const lines = [`Verification ${r.verification_id}`];
+  lines.push(`Run kind: ${r.run_kind}`);
+  if (r.recipe_revision_id) lines.push(`Recipe: ${r.recipe_revision_id}`);
+  lines.push(`Exit code: ${r.exit_code} (expected ${r.expected_exit_code})`);
+  lines.push(`Evidence integrity (capture): ${r.capture_integrity_status}`);
+  lines.push(`Identity equal before/after: ${r.identity_equal_before_after}`);
+  if (r.identity_drift) {
+    lines.push(`  新增未跟踪文件: ${r.identity_drift.added_untracked.join(", ") || "(无)"}`);
+    lines.push(`  ${r.identity_drift.hint}`);
+  }
+  if (r.run_kind === "ad_hoc") {
+    lines.push("Derived result: ad_hoc_evidence");
+    lines.push("临时命令不参与 acceptance 推导，不能形成 passing_current。");
+  } else if (!stillOpen) {
+    lines.push("Derived result: passing_current");
+    lines.push("已批准的检查在当前源码上通过。");
+  } else {
+    lines.push(`Derived result: ${stillOpen.reason}`);
+    lines.push(stillOpen.message);
+  }
+  process.stdout.write(`${lines.join("\n")}\n`);
+  return 0;
+}
+
+function cmdStatus(cwd, flags) {
+  const { db, repoId } = ctx(cwd);
+  if (flags.json) {
+    const { items, inputStateHash } = computeAttention(db, repoId, cwd);
+    process.stdout.write(`${JSON.stringify({ input_state_hash: inputStateHash, attention: items }, null, 2)}\n`);
+    return 0;
+  }
+  process.stdout.write(renderStatus(db, repoId, cwd, { all: flags.all === true }));
+  return 0;
+}
+
+function cmdDoctor(cwd, flags) {
+  const { db, repoId } = ctx(cwd);
+  process.stdout.write(runDoctor(db, repoId, cwd, { identityBudget: flags["identity-budget"] === true }));
+  return 0;
+}
