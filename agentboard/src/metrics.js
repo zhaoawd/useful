@@ -1,0 +1,363 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { canonicalPath } from "./paths.js";
+import { loadBudget, evaluate } from "./identity.js";
+import { computeAttention } from "./attention.js";
+
+/**
+ * 18.2 阶段一指标的读出口。
+ *
+ * 六个指标里只有四个能由程序计算，另外两个（Verification 状态正确率、Queue 信任度）
+ * 依赖人工判断。这里如实区分，不为了凑满六项而编造数字。
+ */
+
+/**
+ * 假设 A 的分母不在 AgentBoard 里。
+ *
+ * 如果 Hook 没触发，系统压根不知道有过一次会话——分子和分母都来自同一个 Hook，
+ * 比值会恒等于 1，假设 A 无法证伪。因此分母必须从 Provider 自己的 transcript 取。
+ */
+const PROVIDER_TRANSCRIPTS = {
+  "claude-code": {
+    root: () => path.join(os.homedir(), ".claude", "projects"),
+    /** 每个 .jsonl 是一次会话；cwd 写在行里，不必猜目录名编码。 */
+    readSession(file) {
+      let text;
+      try {
+        text = fs.readFileSync(file, "utf8");
+      } catch {
+        return null;
+      }
+      const out = { session_id: path.basename(file, ".jsonl"), cwd: null, first_timestamp: null };
+      let scanned = 0;
+      for (const line of text.split("\n")) {
+        if (!line || scanned++ > 200) break;
+        let d;
+        try {
+          d = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (!out.cwd && d.cwd) out.cwd = d.cwd;
+        if (!out.first_timestamp && d.timestamp) out.first_timestamp = d.timestamp;
+        if (d.sessionId) out.session_id = d.sessionId;
+        if (out.cwd && out.first_timestamp) break;
+      }
+      return out.cwd ? out : null;
+    },
+  },
+};
+
+function listProviderSessions(provider, worktreePaths, since) {
+  const spec = PROVIDER_TRANSCRIPTS[provider];
+  if (!spec) return { available: false, reason: `没有 ${provider} 的 transcript 适配器` };
+  const root = spec.root();
+  if (!fs.existsSync(root)) {
+    return { available: false, reason: `${root} 不存在，无法取得会话总数` };
+  }
+  const wanted = new Set(worktreePaths);
+  const sessions = [];
+  for (const dir of fs.readdirSync(root)) {
+    const dirPath = path.join(root, dir);
+    let entries;
+    try {
+      if (!fs.statSync(dirPath).isDirectory()) continue;
+      entries = fs.readdirSync(dirPath);
+    } catch {
+      continue;
+    }
+    for (const name of entries) {
+      if (!name.endsWith(".jsonl")) continue;
+      const file = path.join(dirPath, name);
+      const s = spec.readSession(file);
+      if (!s) continue;
+      if (!wanted.has(canonicalPath(s.cwd))) continue;
+      let mtime = null;
+      try {
+        mtime = fs.statSync(file).mtime.toISOString();
+      } catch {
+        /* 文件刚被删除 */
+      }
+      if (since && mtime && mtime < since) continue;
+      sessions.push({ ...s, last_activity_at: mtime });
+    }
+  }
+  return { available: true, root, sessions };
+}
+
+/** 按 attention_key 对相邻快照做 diff（14.5 / 18.2.B）。 */
+export function diffSnapshots(rows) {
+  const open = new Map();
+  const closed = [];
+  const transitions = [];
+  const ruleVersionChanges = [];
+  let prev = null;
+
+  for (const row of rows) {
+    let items;
+    try {
+      items = JSON.parse(row.output_json);
+    } catch {
+      continue;
+    }
+    if (prev && prev.rule_version !== row.rule_version) {
+      ruleVersionChanges.push({
+        at: row.observed_at,
+        from: prev.rule_version,
+        to: row.rule_version,
+      });
+    }
+    const byKey = new Map(items.map((i) => [i.attention_key, i]));
+
+    for (const [key, item] of byKey) {
+      const existing = open.get(key);
+      if (!existing) {
+        open.set(key, {
+          attention_key: key,
+          rule_family: item.rule_family,
+          subject: item.subject ?? null,
+          first_seen_at: row.observed_at,
+          reason: item.reason,
+          severity: item.severity,
+          // 第一份快照里已经存在的项，其真实出现时刻早于本次观测
+          first_seen_is_lower_bound: prev === null,
+        });
+        continue;
+      }
+      if (existing.reason !== item.reason) {
+        transitions.push({
+          attention_key: key,
+          at: row.observed_at,
+          from: existing.reason,
+          to: item.reason,
+        });
+        existing.reason = item.reason;
+        existing.severity = item.severity;
+      }
+    }
+
+    for (const [key, entry] of [...open]) {
+      if (byKey.has(key)) continue;
+      open.delete(key);
+      closed.push({
+        ...entry,
+        closed_at: row.observed_at,
+        duration_seconds: Math.round(
+          (Date.parse(row.observed_at) - Date.parse(entry.first_seen_at)) / 1000,
+        ),
+      });
+    }
+    prev = row;
+  }
+
+  return { open: [...open.values()], closed, transitions, ruleVersionChanges };
+}
+
+/** 18.2.C 可行动率：每个 reason 是否都带 why / clear_when / suggested_action。 */
+export function actionability(rows) {
+  const byReason = new Map();
+  for (const row of rows) {
+    let items;
+    try {
+      items = JSON.parse(row.output_json);
+    } catch {
+      continue;
+    }
+    for (const it of items) {
+      const key = `${it.rule_family} / ${it.reason}`;
+      const ok =
+        it.why &&
+        Object.keys(it.why).length > 0 &&
+        Array.isArray(it.clear_when) &&
+        it.clear_when.length > 0 &&
+        it.suggested_action &&
+        (it.suggested_action.command || it.suggested_action.procedure);
+      const prev = byReason.get(key);
+      byReason.set(key, {
+        reason: key,
+        seen: (prev?.seen ?? 0) + 1,
+        actionable: (prev?.actionable ?? true) && !!ok,
+      });
+    }
+  }
+  const all = [...byReason.values()];
+  return {
+    reasons: all,
+    total: all.length,
+    actionable: all.filter((r) => r.actionable).length,
+  };
+}
+
+export function collectMetrics(db, repoId, cwd, { since = null, provider = "claude-code" } = {}) {
+  const attempts = db
+    .prepare("SELECT * FROM attempts WHERE repo_id = ? AND removed_at IS NULL")
+    .all(repoId);
+  const worktreePaths = attempts.map((a) => a.worktree_path);
+
+  // --- 假设 A：Hook 覆盖率 ---
+  const external = listProviderSessions(provider, worktreePaths, since);
+  const hookSessions = db
+    .prepare("SELECT DISTINCT session_id FROM sessions WHERE repo_id = ? AND provider = ?")
+    .all(repoId, provider)
+    .map((r) => r.session_id);
+  const hookSessionSet = new Set(hookSessions);
+  const hook = external.available
+    ? {
+        available: true,
+        transcript_root: external.root,
+        provider_sessions: external.sessions.length,
+        sessions_with_hook: external.sessions.filter((s) => hookSessionSet.has(s.session_id)).length,
+        sessions_without_hook: external.sessions
+          .filter((s) => !hookSessionSet.has(s.session_id))
+          .map((s) => ({ session_id: s.session_id, last_activity_at: s.last_activity_at }))
+          .slice(0, 10),
+      }
+    : { available: false, reason: external.reason };
+
+  // --- 假设 A：facts 覆盖率（当前快照）---
+  const budget = loadBudget(repoId);
+  const coverage = [];
+  for (const attempt of attempts) {
+    const ev = evaluate(repoId, attempt.worktree_path, budget);
+    if (ev.availability !== "available") {
+      coverage.push({
+        worktree_path: attempt.worktree_path,
+        state: "unavailable",
+        availability: ev.availability,
+      });
+      continue;
+    }
+    const covered = !!db
+      .prepare(
+        `SELECT 1 FROM checkpoints
+          WHERE repo_id = ? AND worktree_path = ?
+            AND facts_status = 'succeeded' AND workspace_state_hash = ? LIMIT 1`,
+      )
+      .get(repoId, attempt.worktree_path, ev.workspaceStateHash);
+    coverage.push({
+      worktree_path: attempt.worktree_path,
+      state: covered ? "covered" : "uncovered",
+    });
+  }
+
+  // --- 假设 B：Attention 生命周期与可行动率 ---
+  const rows = since
+    ? db
+        .prepare("SELECT * FROM attention_observations WHERE observed_at >= ? ORDER BY observed_at")
+        .all(since)
+    : db.prepare("SELECT * FROM attention_observations ORDER BY observed_at").all();
+
+  const checkpointCount = db
+    .prepare("SELECT COUNT(*) AS n FROM checkpoints WHERE repo_id = ?")
+    .get(repoId).n;
+
+  return {
+    since,
+    provider,
+    hook_coverage: hook,
+    facts_coverage: coverage,
+    checkpoints: checkpointCount,
+    observations: rows.length,
+    lifecycle: diffSnapshots(rows),
+    actionability: actionability(rows),
+  };
+}
+
+export function renderMetrics(m) {
+  const L = [];
+  const pct = (a, b) => (b === 0 ? "n/a" : `${((a / b) * 100).toFixed(0)}%`);
+
+  L.push("AgentBoard 阶段一指标");
+  L.push(m.since ? `窗口: ${m.since} 起` : "窗口: 全部历史");
+  L.push("");
+
+  L.push("假设 A — Agent 停止时能自动留下事实记录");
+  const h = m.hook_coverage;
+  if (!h.available) {
+    L.push(`  Hook 覆盖率: 无法测量 — ${h.reason}`);
+    L.push("  注意：分子分母若都来自 Hook，比值恒为 1，假设 A 无法证伪。");
+  } else {
+    L.push(
+      `  Hook 覆盖率: ${h.sessions_with_hook}/${h.provider_sessions} ` +
+        `(${pct(h.sessions_with_hook, h.provider_sessions)})`,
+    );
+    L.push(`  分母来源: ${h.transcript_root}（Provider 自己的 transcript）`);
+    if (h.sessions_without_hook.length) {
+      L.push("  未触发 Hook 的会话:");
+      for (const s of h.sessions_without_hook) {
+        L.push(`    ${s.session_id}  最后活动 ${s.last_activity_at ?? "?"}`);
+      }
+    }
+    L.push(
+      "  口径: 会话中至少触发过一次 Hook 的比例。transcript 在会话开始时即存在，" +
+        "因此正在进行的会话会压低该值。",
+    );
+  }
+  const covered = m.facts_coverage.filter((c) => c.state === "covered").length;
+  const total = m.facts_coverage.filter((c) => c.state !== "unavailable").length;
+  L.push(`  facts 覆盖率(当前): ${covered}/${total} (${pct(covered, total)})`);
+  for (const c of m.facts_coverage) {
+    if (c.state !== "covered") L.push(`    ${c.state}: ${c.worktree_path}`);
+  }
+  L.push(`  Checkpoint 总数: ${m.checkpoints}`);
+  L.push("");
+
+  L.push("假设 B — Verification 与 Attention 可信");
+  L.push(`  Queue 快照变更数: ${m.observations}`);
+  const lc = m.lifecycle;
+  L.push(`  当前未消除: ${lc.open.length}  已消除: ${lc.closed.length}  reason 变更: ${lc.transitions.length}`);
+  if (lc.ruleVersionChanges.length) {
+    L.push("  规则版本变化（跨越处的 diff 不能归因于事实变化）:");
+    for (const c of lc.ruleVersionChanges) L.push(`    ${c.at}  ${c.from} → ${c.to}`);
+  }
+  if (lc.closed.length) {
+    L.push("  已消除项的存活时长:");
+    for (const c of lc.closed.slice(-10)) {
+      L.push(
+        `    ${fmtDuration(c.duration_seconds)}  ${c.rule_family} / ${c.reason}` +
+          `  ${subjectLabel(c.subject)}` +
+          (c.first_seen_is_lower_bound ? "  (时长为下界)" : ""),
+      );
+    }
+  }
+  if (lc.open.length) {
+    L.push("  当前未消除项:");
+    for (const o of lc.open) {
+      L.push(
+        `    ${o.severity}  ${o.rule_family} / ${o.reason}  ${subjectLabel(o.subject)}` +
+          `  自 ${o.first_seen_at}`,
+      );
+    }
+  }
+  const a = m.actionability;
+  L.push(`  可行动率: ${a.actionable}/${a.total} (${pct(a.actionable, a.total)})`);
+  for (const r of a.reasons) {
+    if (!r.actionable) L.push(`    缺 why / clear_when / suggested_action: ${r.reason}`);
+  }
+  L.push("");
+
+  L.push("无法自动测量（需人工判断，见 18.2）");
+  L.push("  Verification 状态正确率: 抽查 status --all 的判定是否与实际相符");
+  L.push("  Queue 信任度: 是否开始习惯性跳过某类项");
+  L.push("  Ghost Attention: 上表只给出生命周期。判定“谓词已为 false 但项仍显示”");
+  L.push("    仍需规则测试或输入快照重放——input_state_hash 只标识输入，不能单独证明。");
+
+  return `${L.join("\n")}\n`;
+}
+
+/** 同一 reason 可能落在不同 worktree 或 criterion 上，必须把 subject 显示出来。 */
+function subjectLabel(subject) {
+  if (!subject) return "";
+  const parts = [];
+  if (subject.worktree_path) parts.push(subject.worktree_path);
+  if (subject.criterion_key) parts.push(subject.criterion_key);
+  return parts.join(" ") || subject.repo_id || "";
+}
+
+function fmtDuration(sec) {
+  if (sec < 60) return `${sec}s`;
+  if (sec < 3600) return `${Math.round(sec / 60)}m`;
+  if (sec < 86400) return `${(sec / 3600).toFixed(1)}h`;
+  return `${(sec / 86400).toFixed(1)}d`;
+}

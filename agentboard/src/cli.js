@@ -12,6 +12,7 @@ import { runVerification } from "./verify.js";
 import { renderStatus } from "./status.js";
 import { computeAttention } from "./attention.js";
 import { runDoctor } from "./doctor.js";
+import { collectMetrics, renderMetrics } from "./metrics.js";
 import { ignoredPaths } from "./git.js";
 import { handleHookEvent, installHooks } from "./hooks.js";
 
@@ -30,6 +31,7 @@ const USAGE = `agentboard — 阶段一（facts-only Checkpoint + 已批准 Reci
   agentboard recipe create --criterion <KEY> [--task <ID>] [--cwd <目录>]
                            [--expect-exit <N>] [--artifact <路径> ...] -- <验证命令>
   agentboard doctor [--identity-budget]
+  agentboard metrics [--since <ISO8601>] [--json]
 
 阶段二命令（report / decide / Claim / Decision）尚未实现，见规格第 6.3 节。
 `;
@@ -138,6 +140,8 @@ export async function main(argv) {
       return cmdStatus(cwd, flags);
     case "doctor":
       return cmdDoctor(cwd, flags);
+    case "metrics":
+      return cmdMetrics(cwd, flags);
     case "hook":
       return handleHookEvent(cwd, sub, flags);
     default:
@@ -368,6 +372,18 @@ function cmdStatus(cwd, flags) {
     return 0;
   }
   process.stdout.write(renderStatus(db, repoId, cwd, { all: flags.all === true }));
+  return 0;
+}
+
+function cmdMetrics(cwd, flags) {
+  const { db, repoId } = ctx(cwd);
+  // 先算一次当前 Queue：若与上次不同会写入观测，保证指标读到的是最新状态
+  computeAttention(db, repoId, cwd);
+  const m = collectMetrics(db, repoId, cwd, {
+    since: flags.since && flags.since !== true ? String(flags.since) : null,
+    provider: flags.provider && flags.provider !== true ? String(flags.provider) : "claude-code",
+  });
+  process.stdout.write(flags.json ? `${JSON.stringify(m, null, 2)}\n` : renderMetrics(m));
   return 0;
 }
 

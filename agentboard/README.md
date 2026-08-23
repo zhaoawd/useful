@@ -45,6 +45,7 @@ agentboard checkpoint                    # facts-only，不调用 LLM
 agentboard verify --criterion AC-2       # 执行已登记的 Recipe
 agentboard status                        # 只显示需要人处理的事项
 agentboard status --all                  # 加上 Task、现场、acceptance、证据
+agentboard metrics                       # 两周试用的阶段一指标
 ```
 
 临时命令必须显式声明，且不参与推导：
@@ -91,6 +92,16 @@ Commit trailer
 - **身份分层。** Source Content Identity 用于 Verification 过期判定，Workspace Context Identity（`workspace_state_hash`）用于 Checkpoint 覆盖关系，`criterion_sha256` 单独比较。见 `src/identity.js`。
 - **untracked manifest 只接受 Git 报告的非 ignored 路径**，预算检查发生在内容哈希之前，超限时不生成截断哈希。
 - **`index_tree_sha` 由 `git ls-files -s` 摘要得出**，而不是 `git write-tree`——后者会向对象库写入新对象，扫描不应有副作用。
+
+## 试用指标
+
+规格 18.2 给阶段一定了六个指标。`agentboard metrics` 计算其中四个，并明确列出另外两个只能人工判断。
+
+**Hook 覆盖率的分母不在 AgentBoard 里。** 如果 Hook 没触发，系统压根不知道有过一次会话——分子分母都来自同一个 Hook，比值会恒等于 1，假设 A 无法证伪。因此分母从 Provider 自己的 transcript 取（`~/.claude/projects/*/*.jsonl`，按行内的 `cwd` 匹配本仓库的 worktree，不猜目录名编码）。
+
+口径：**会话中至少触发过一次 Hook 的比例**。transcript 在会话开始时即存在，因此正在进行的会话会压低该值。
+
+Ghost Attention 只给出生命周期表（按 `attention_key` 对相邻快照做 diff，见规格 14.5）。"谓词已为 false 但项仍显示"的判定仍需规则测试或输入快照重放——`input_state_hash` 只标识输入，不能单独证明。
 
 ## 测试
 

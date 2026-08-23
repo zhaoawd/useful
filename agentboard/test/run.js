@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { makeSandbox, cleanupAll, pick, reasonsOf } from "./harness.js";
 import { applyCrossFamilySuppression } from "../src/attention.js";
+import { diffSnapshots } from "../src/metrics.js";
 
 const results = [];
 let failed = 0;
@@ -366,6 +367,83 @@ test("产物未被 .gitignore 排除时，失败原因必须可见并可处理",
   s.git(["commit", "-qm", "ignore artifact"]);
   s.abOk(["verify", "--criterion", "AC-2"]);
   assert.equal(pick(s.attention(), "verification_problem").length, 0);
+});
+
+test("metrics：生命周期 diff 按 attention_key 计算，可行动率覆盖每个 reason", () => {
+  const s = ready("metrics");
+
+  // 制造一段有出现、有变更、有消除的历史
+  s.write("src.txt", "dirty\n");
+  s.attention();                                  // missing_facts + no_evidence 出现
+  s.abOk(["checkpoint"]);
+  s.attention();                                  // missing_facts 消除
+  s.abOk(["verify", "--criterion", "AC-2"]);
+  s.attention();                                  // no_evidence 消除
+
+  const m = JSON.parse(s.abOk(["metrics", "--json"]).stdout);
+
+  // 每个出现过的 reason 都必须带 why / clear_when / suggested_action（18.2.C）
+  assert.ok(m.actionability.total > 0);
+  assert.equal(
+    m.actionability.actionable,
+    m.actionability.total,
+    `不可行动的 reason: ${m.actionability.reasons.filter((r) => !r.actionable).map((r) => r.reason)}`,
+  );
+
+  // 生命周期按 attention_key 计算，不是按快照条数
+  const closedKeys = m.lifecycle.closed.map((c) => c.rule_family);
+  assert.ok(closedKeys.includes("checkpoint_problem"), "missing_facts 应被记为已消除");
+  assert.ok(closedKeys.includes("verification_problem"), "no_evidence 应被记为已消除");
+  for (const c of m.lifecycle.closed) {
+    assert.ok(Number.isFinite(c.duration_seconds));
+    assert.ok(c.attention_key.includes(":"));
+  }
+
+  // Hook 覆盖率的分母必须来自 AgentBoard 之外，否则假设 A 无法证伪
+  assert.ok("available" in m.hook_coverage);
+  if (m.hook_coverage.available) {
+    assert.ok(m.hook_coverage.transcript_root.length > 0);
+  }
+
+  // facts 覆盖率反映当前快照
+  assert.equal(m.facts_coverage.filter((c) => c.state === "covered").length, 1);
+
+  const text = s.abOk(["metrics"]).stdout;
+  assert.match(text, /假设 A/);
+  assert.match(text, /假设 B/);
+  assert.match(text, /无法自动测量/);
+});
+
+test("metrics：第一份快照里已存在的项，时长标为下界", () => {
+  const rows = [
+    {
+      observed_at: "2026-08-23T10:00:00.000Z",
+      rule_version: "1",
+      output_json: JSON.stringify([
+        { attention_key: "a:attempt:x", rule_family: "checkpoint_problem", reason: "missing_facts", severity: "P0" },
+      ]),
+    },
+    {
+      observed_at: "2026-08-23T10:05:00.000Z",
+      rule_version: "1",
+      output_json: JSON.stringify([]),
+    },
+  ];
+  const d = diffSnapshots(rows);
+  assert.equal(d.closed.length, 1);
+  assert.equal(d.closed[0].duration_seconds, 300);
+  assert.equal(d.closed[0].first_seen_is_lower_bound, true);
+
+  // 规则版本变化必须被标出：跨越处的 diff 不能归因于事实变化
+  const withBump = diffSnapshots([
+    rows[0],
+    { ...rows[1], rule_version: "2", output_json: rows[0].output_json },
+  ]);
+  assert.equal(withBump.ruleVersionChanges.length, 1);
+  assert.deepEqual(
+    { from: withBump.ruleVersionChanges[0].from, to: withBump.ruleVersionChanges[0].to },
+    { from: "1", to: "2" },
+  );
 });
 
 test("跨族抑制表（14.2）", () => {
