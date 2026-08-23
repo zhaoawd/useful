@@ -11,7 +11,7 @@
 | 核心交付 | 阶段一：`checkpoint`、`verify`、`status` 三个日常主命令，`recipe create` 一个设置命令，一个 Provider Hook，SQLite 数据库 |
 | 相对既往版本的变化 | 见第 0 章 |
 | 参考实现 | `agentboard/`（Node ESM + `node:sqlite`，零依赖，要求 Node ≥ 22） |
-| 阶段一验收 | 第 18 章场景 1、3–13 + 实施评审回归，共 24 项自动化测试 |
+| 阶段一验收 | 第 18 章场景 1、3–16，共 24 项自动化测试 |
 
 # 0. 修订说明
 
@@ -33,6 +33,8 @@
 - 14.5：`input_state_hash` 必须覆盖 Checkpoint 覆盖关系、criterion revision、当前 Recipe、Verification run 与所选 run 的当前证据完整性。只放 attempt 层字段时，`verify` 前后哈希不变，无法区分"输入变化"与"相同输入产生不同输出"；
 - 18.2：可行动率的分母是**阶段一 reason 目录**，未观测到的 reason 单列，不计入通过；Hook 覆盖率的分母需按 `cwd` 前缀归属并包含试用期内已删除的 worktree；
 - 场景 5 按实际算法修正（见 18.1）。
+
+三个修复对应的黑盒验收场景 14、15、16 与 P1 约束覆盖对照表一并写入 18.1。按 0.5 收敛原则，没有验收场景的运行规则不得进入阶段一，因此这些场景属于本次修订而非后续版本。
 
 ## 0.2 v1.2 → v1.2.1
 
@@ -3050,6 +3052,81 @@ And   verification_problem 消失
 
 本场景同时验收 9.2 的组合效应说明、9.4 的自毁式 run 可见性、11.3 的 `identity_drift` 与 13.5 的登记时检查。
 
+### 场景 14：执行未真正完成时不得判为通过
+
+```text
+Given Recipe 声明了产物，但命令执行后并未生成该产物
+When  执行 agentboard verify
+Then  结果不得为 passing_current
+And   显示 verification_problem / invalid_evidence
+And   why 指出是哪个声明产物没有被采集到
+
+Given Recipe 的命令不存在，进程根本没有启动
+When  执行 agentboard verify
+Then  结果不得为 passing_current
+
+Given 命令被信号终止
+When  执行 agentboard verify
+Then  结果不得为 passing_current
+
+Given 尝试把期望退出码登记为负数
+When  执行 agentboard recipe create --expect-exit -1
+Then  命令被拒绝并说明理由
+```
+
+不变量：**`passing_current` 要求这次执行真的发生过、真的跑完了、且 Recipe 声明的证据齐备。**退出码相等不足以证明这三件事——进程未启动或被信号终止时退出码只是占位值，缺失的产物也不会出现在 manifest 里。
+
+### 场景 15：同一 Task 的多个 Attempt 互不覆盖
+
+```text
+Given 同一个 Task 与 criterion revision 关联到两个 worktree
+And   两个 worktree 各自处于不同的验证状态
+When  执行 agentboard status
+Then  Queue 中同时保留两项，各自指向自己的 worktree
+And   两项的 attention_key 不同
+
+When  在其中一个 worktree 执行 agentboard verify
+Then  输出只引用该 worktree 对应的结论
+And   不引用另一个 worktree 的状态
+```
+
+不变量：**Verification 是针对每个 worktree 的当前源码计算的，因此结论的主体是 (attempt, criterion revision)，不是 criterion revision。**任何以 criterion 为唯一主体的收敛都会静默丢弃一个真实结论。
+
+### 场景 16：并发 Checkpoint 不静默丢记录
+
+```text
+Given 多个进程同时触发 checkpoint（多个 Agent 同时停止）
+When  全部执行完毕
+Then  所有命令都成功
+And   写入的 Checkpoint 数量与触发次数一致
+And   不出现 database is locked
+
+Given Hook 执行过程中确实发生了失败
+Then  Agent 的正常退出不受影响
+And   agentboard doctor 能从 hook-failures.log 报告该失败
+```
+
+不变量：**无静默丢失、记录数一致、失败可见。**并发数由测试配置决定（当前回归测试用 24 个并发进程作为参考规模），规格不把某个具体并发数定义为产品保证。
+
+### P1 级约束的覆盖对照
+
+以下约束不单独成场景，作为上述场景的子断言或由回归测试覆盖，避免第 18 章退化成测试用例目录：
+
+| 约束 | 出处 | 覆盖位置 |
+|---|---|---|
+| `expected_exit_code` 禁止为负 | 11.1 | 场景 14 |
+| `artifacts` 禁止绝对路径与 `..` | 11.1 | 回归测试 |
+| 产物的 ignore 检查与漂移归因相对 Recipe 的 `cwd` | 11.3、13.5 | 场景 13 的变体，回归测试 |
+| `input_state_hash` 覆盖判定消费的全部输入 | 14.5 | 回归测试 |
+| `metrics --since` 同时约束 Checkpoint 计数 | 18.2 | 回归测试 |
+| Hook 分母按 `cwd` 前缀归属并含已删除 worktree | 18.2 | 回归测试 |
+
+对应关系是固定的：
+
+```text
+产品不变量 → 第 18 章验收场景 → 自动化回归测试
+```
+
 ## 18.2 两周试用核心指标
 
 指标必须按阶段拆分。阶段一不生成 semantic，无法回答“下一步是什么”和“哪些决策阻塞后续”；用完整指标衡量阶段一，会因尚未实现的阶段二能力得出“失败”的结论。
@@ -3209,7 +3286,7 @@ v1.1 的文档修订按三轮进行，避免 Schema 先于产品承诺固化：
 
 - 临时 Git 仓库；
 - 多 worktree；
-- 第 18 章阶段一场景：1（facts 部分）、3、4、5、6、7、8、9、10、11、12、13；
+- 第 18 章阶段一场景：1（facts 部分）、3–16；
 - 场景 9 需要构造超预算的 untracked 目录；
 - 场景 10 需要构造“先失败后成功”和“先损坏后重建”两条序列；
 - 阶段一试用基线。
@@ -3236,6 +3313,8 @@ Commit trailer 注入与解析
 - Evidence 哈希篡改测试（验证读取的是 `current_evidence_integrity` 而非 `capture_integrity_status`）；
 - 身份预算超限测试，含“不生成截断哈希”与“抑制下游项”两条断言；
 - 产物未 ignore 的回归测试：登记警告、verify 漂移说明、no_evidence 的 last_run_rejected；
+- 并发 Checkpoint 测试：全部成功、记录数一致、无 database is locked；
+- P1 约束回归：产物路径校验、`input_state_hash` 覆盖面、metrics 窗口与分母口径；
 - Hook fixture 测试；
 - Claim key 绑定失败测试（阶段二）；
 - 最重要的是第 18 章的端到端行为测试。

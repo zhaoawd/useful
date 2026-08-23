@@ -329,7 +329,7 @@ test("场景 12：Git 扫描失败时只显示原因", () => {
   assert.match(broken.stderr, /git/i);
 });
 
-test("产物未被 .gitignore 排除时，失败原因必须可见并可处理", () => {
+test("场景 13：产物未被 .gitignore 排除时，失败原因可见且可处理", () => {
   const s = makeSandbox("artifact");
   s.abOk(["init"]);
   s.abOk(["task", "create", "TASK-142", "--goal", "g", "--ac", "AC-2=可观察行为"]);
@@ -449,7 +449,7 @@ test("metrics：第一份快照里已存在的项，时长标为下界", () => {
   );
 });
 
-test("P0-1：声明的产物缺失时不得形成 passing_current", () => {
+test("场景 14：执行未真正完成时不得判为通过", () => {
   const s = makeSandbox("missing-artifact");
   s.abOk(["init"]);
   s.abOk(["task", "create", "T-1", "--goal", "g", "--ac", "AC-1=行为"]);
@@ -469,9 +469,17 @@ test("P0-1：声明的产物缺失时不得形成 passing_current", () => {
   assert.ok(
     items[0].why.missing_or_mismatched_files.some((f) => f.problem === "missing_at_capture"),
   );
+
+  // 被信号终止：退出码只是占位值，不能因为它碰巧等于期望值就算通过
+  s.write("kill.sh", "#!/bin/sh\nkill -TERM $$\n");
+  fs.chmodSync(path.join(s.repo, "kill.sh"), 0o755);
+  s.abOk(["recipe", "create", "--criterion", "AC-1", "--", "./kill.sh"]);
+  const killed = s.abOk(["verify", "--criterion", "AC-1"]).stdout;
+  assert.doesNotMatch(killed, /Derived result: passing_current/);
+  assert.equal(pick(s.attention(), "verification_problem")[0].reason, "invalid_evidence");
 });
 
-test("P0-2：同一 criterion 在不同 worktree 上的结论不得互相覆盖", () => {
+test("场景 15：同一 Task 的多个 Attempt 互不覆盖", () => {
   const s = makeSandbox("multi-wt");
   s.abOk(["init"]);
   s.abOk(["task", "create", "T-1", "--goal", "g", "--ac", "AC-1=行为"]);
@@ -507,7 +515,7 @@ test("P0-2：同一 criterion 在不同 worktree 上的结论不得互相覆盖"
   assert.equal(reasons[wt.path], "failing_current");
 });
 
-test("P0-3：并发 checkpoint 不得因 database is locked 丢记录", () => {
+test("场景 16：并发 Checkpoint 不静默丢记录", () => {
   const s = ready("concurrent");
   const N = 24;
   const { codes, stderr } = s.concurrent(["checkpoint"], N);
@@ -518,7 +526,7 @@ test("P0-3：并发 checkpoint 不得因 database is locked 丢记录", () => {
   assert.equal(s.query("SELECT COUNT(*) AS n FROM checkpoints")[0].n, N, "不得丢记录");
 });
 
-test("P1：进程未启动不得因退出码占位值被判为通过", () => {
+test("场景 14 子断言：进程未启动，且期望退出码不得为负", () => {
   const s = makeSandbox("spawn-fail");
   s.abOk(["init"]);
   s.abOk(["task", "create", "T-1", "--goal", "g", "--ac", "AC-1=行为"]);
@@ -535,7 +543,7 @@ test("P1：进程未启动不得因退出码占位值被判为通过", () => {
   assert.doesNotMatch(out, /Derived result: passing_current/);
 });
 
-test("P1：产物路径不得逃出执行目录", () => {
+test("P1 约束：产物路径不得逃出执行目录", () => {
   const s = makeSandbox("traversal");
   s.abOk(["init"]);
   s.abOk(["task", "create", "T-1", "--goal", "g", "--ac", "AC-1=行为"]);
@@ -546,7 +554,7 @@ test("P1：产物路径不得逃出执行目录", () => {
   }
 });
 
-test("P1：input_state_hash 必须能区分输入变化", () => {
+test("P1 约束：input_state_hash 必须能区分输入变化", () => {
   const s = ready("input-hash");
   const h = () => JSON.parse(s.abOk(["status", "--json"]).stdout).input_state_hash;
   const before = h();                       // no_evidence
@@ -555,7 +563,7 @@ test("P1：input_state_hash 必须能区分输入变化", () => {
   assert.notEqual(before, after, "verify 改变了输入，哈希必须随之变化");
 });
 
-test("P1：metrics --since 必须同时约束 Checkpoint 计数", () => {
+test("P1 约束：metrics --since 必须同时约束 Checkpoint 计数", () => {
   const s = ready("since");
   s.abOk(["checkpoint"]);
   const all = JSON.parse(s.abOk(["metrics", "--json"]).stdout);
@@ -564,7 +572,7 @@ test("P1：metrics --since 必须同时约束 Checkpoint 计数", () => {
   assert.equal(future.checkpoints, 0);
 });
 
-test("P1：产物的 ignore 检查与漂移归因必须相对 Recipe 的 --cwd", () => {
+test("P1 约束：产物的 ignore 检查与漂移归因必须相对 Recipe 的 --cwd", () => {
   const s = makeSandbox("recipe-cwd");
   s.abOk(["init"]);
   s.abOk(["task", "create", "T-1", "--goal", "g", "--ac", "AC-1=行为"]);
