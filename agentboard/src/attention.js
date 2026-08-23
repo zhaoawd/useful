@@ -453,6 +453,7 @@ export function computeAttention(db, repoId, cwd) {
     ) {
       const latest = latestCheckpoint(db, repoId, attempt.worktree_path);
       const facts = evalResult.workspaceContextIdentity;
+      const counts = countChanges(attempt.worktree_path);
       raw.push(
         item("checkpoint_problem", "attempt", attempt.worktree_path, "missing_facts", {
           subject: attemptSubject(repoId, attempt),
@@ -462,7 +463,10 @@ export function computeAttention(db, repoId, cwd) {
             current_workspace_state_hash: evalResult.workspaceStateHash,
             latest_checkpoint_state_hash: latest?.workspace_state_hash ?? null,
             latest_checkpoint_at: latest?.created_at ?? null,
-            changed_file_count: countChanges(attempt.worktree_path).changed,
+            // 未跟踪文件同样构成"代码活动"并改变 workspace_state_hash。
+            // 只显示已跟踪的变更数会出现 "dirty files: 0" 却报缺失交接的自相矛盾。
+            changed_file_count: counts.changed,
+            untracked_count: counts.untracked,
             new_commit_count: null,
             branch: facts.branch,
           },

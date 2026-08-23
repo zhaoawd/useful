@@ -63,7 +63,11 @@ function whyLines(it) {
     if (w[key] !== undefined && w[key] !== null) out[label] = fmt(w[key]);
   };
   pick("branch", "branch");
-  pick("changed_file_count", "dirty files");
+  if (w.changed_file_count !== undefined) {
+    const parts = [`${w.changed_file_count} tracked`];
+    if (w.untracked_count) parts.push(`${w.untracked_count} untracked`);
+    out["dirty files"] = parts.join(", ");
+  }
   pick("exit_code", "exit code", (v) => `${v} (expected ${w.expected_exit_code})`);
   pick("evidence_source_content_identity", "evidence source", (v) => shortSha(v.head_sha));
   pick("current_source_content_identity", "current source", (v) => shortSha(v.head_sha));
