@@ -1,6 +1,6 @@
 # agentboard（阶段一）
 
-按 [`AgentBoard_MVP_产品与技术设计规格_v1.2.2.md`](../AgentBoard_MVP_产品与技术设计规格_v1.2.2.md) 第 6.2 节实现的阶段一。
+实现 [`AgentBoard_MVP_产品与技术设计规格_v1.2.3.md`](../AgentBoard_MVP_产品与技术设计规格_v1.2.3.md)：阶段一（第 6.2 节）已完成并在试用中，阶段二（第 6.3 节）已完成但由 6.6 的阶段开关默认关闭。
 
 零依赖：Node ESM + 内置 `node:sqlite`，与仓库里 `local-dash` 的约定一致。要求 **Node ≥ 22**。
 
