@@ -652,6 +652,70 @@ test("Attention 观测只在输出变化时写入（14.5）", () => {
   assert.ok(countObs() > a, "输出变化时必须写入观测");
 });
 
+test("Hook 装进本机私有的 settings.local.json，并清理旧位置", () => {
+  const s = makeSandbox("hook-local");
+  const claude = path.join(s.repo, ".claude");
+  fs.mkdirSync(claude, { recursive: true });
+  // 旧位置里同时有别人的 Hook 和 agentboard 的 Hook：只有后者该被摘掉。
+  fs.writeFileSync(
+    path.join(claude, "settings.json"),
+    JSON.stringify({
+      hooks: {
+        Stop: [
+          { hooks: [{ type: "command", command: "/somewhere/agentboard hook stop" }] },
+          { hooks: [{ type: "command", command: "make lint" }] },
+        ],
+      },
+    }),
+  );
+  // 本机文件里已有的设置必须原样保留。
+  fs.writeFileSync(
+    path.join(claude, "settings.local.json"),
+    JSON.stringify({ permissions: { allow: ["Bash(ls:*)"] } }),
+  );
+
+  s.abOk(["init", "--install-hooks"]);
+
+  const local = JSON.parse(fs.readFileSync(path.join(claude, "settings.local.json"), "utf8"));
+  assert.deepEqual(local.permissions.allow, ["Bash(ls:*)"], "已有设置不得被覆盖");
+  assert.equal(Object.keys(local.hooks).sort().join(","), "SessionEnd,Stop");
+
+  const legacy = JSON.parse(fs.readFileSync(path.join(claude, "settings.json"), "utf8"));
+  assert.equal(legacy.hooks.Stop.length, 1, "只该摘掉 agentboard 自己的条目");
+  assert.ok(JSON.stringify(legacy.hooks.Stop).includes("make lint"), "别人的 Hook 必须留下");
+});
+
+test("旧位置只剩空壳时整个文件删除，不留未跟踪噪声", () => {
+  const s = makeSandbox("hook-legacy-empty");
+  const claude = path.join(s.repo, ".claude");
+  fs.mkdirSync(claude, { recursive: true });
+  fs.writeFileSync(
+    path.join(claude, "settings.json"),
+    JSON.stringify({
+      hooks: {
+        SessionEnd: [{ hooks: [{ type: "command", command: "/x/agentboard hook sessionend" }] }],
+      },
+    }),
+  );
+  s.abOk(["init", "--install-hooks"]);
+  assert.equal(
+    fs.existsSync(path.join(claude, "settings.json")),
+    false,
+    "空壳文件会一直算作源码活动，必须删掉",
+  );
+});
+
+test("重装 Hook 不重置测量窗口", () => {
+  const s = makeSandbox("hook-window");
+  const first = s.abOk(["init", "--install-hooks"]);
+  const at = JSON.parse(fs.readFileSync(s.configFile(), "utf8")).hooks_installed_at["claude-code"];
+  assert.ok(at, "首次安装必须记录时刻");
+  assert.ok(first.stdout.includes("settings.local.json"));
+  s.abOk(["init", "--install-hooks"]);
+  const again = JSON.parse(fs.readFileSync(s.configFile(), "utf8")).hooks_installed_at["claude-code"];
+  assert.equal(again, at, "重装不得移动窗口起点");
+});
+
 // ---------------------------------------------------------------- 汇总
 for (const [state, name, err] of results) {
   process.stdout.write(`${state}  ${name}\n`);

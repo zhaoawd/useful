@@ -70,6 +70,11 @@ export function makeSandbox(name) {
     return path.join(home, "repos", repoIds[0], "evidence", verificationId);
   };
 
+  const configFile = () => {
+    const repoIds = fs.readdirSync(path.join(home, "repos"));
+    return path.join(home, "repos", repoIds[0], "config.json");
+  };
+
   const dbFile = () => {
     const repoIds = fs.readdirSync(path.join(home, "repos"));
     return path.join(home, "repos", repoIds[0], "board.sqlite");
@@ -136,6 +141,7 @@ export function makeSandbox(name) {
     attention,
     write,
     setBudget,
+    configFile,
     evidencePathFor,
     query,
     attemptRow,

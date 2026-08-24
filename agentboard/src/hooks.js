@@ -18,7 +18,13 @@ export const PHASE1_EVENTS = ["Stop", "SessionEnd"];
 
 const PROVIDERS = {
   "claude-code": {
-    settingsPath: (repoRoot) => path.join(repoRoot, ".claude", "settings.json"),
+    // 装进 settings.local.json 而不是 settings.json：Hook 命令是本机 agentboard
+    // 可执行文件的绝对路径，换一台机器必然失效，共享出去只会让别人的会话每次退出
+    // 都报错。settings.local.json 正是「本机私有、不入库」的那一层，Claude Code
+    // 会把它和 settings.json 的 Hook 合并生效。
+    settingsPath: (repoRoot) => path.join(repoRoot, ".claude", "settings.local.json"),
+    // 早期版本装在 settings.json；不清理会两边各留一份，同一事件触发两次采集。
+    legacySettingsPaths: (repoRoot) => [path.join(repoRoot, ".claude", "settings.json")],
     build(existing) {
       const settings = { ...existing };
       settings.hooks = { ...(settings.hooks ?? {}) };
@@ -58,11 +64,51 @@ export function installHooks(cwd, provider = "claude-code") {
   }
   const next = spec.build(existing);
   fs.writeFileSync(settingsPath, `${JSON.stringify(next, null, 2)}\n`);
+  const migrated = removeLegacyHooks(spec, repoRoot);
 
   // 记录安装时刻：Hook 覆盖率的分母是 Provider 的全部 transcript，
   // 不划窗口就会把安装之前的历史会话算进去，得出一个必然极低且无意义的比值。
   const installedAt = recordHookInstall(cwd, provider);
-  return { provider, settingsPath, events: PHASE1_EVENTS, installedAt };
+  return { provider, settingsPath, events: PHASE1_EVENTS, installedAt, migrated };
+}
+
+/**
+ * 把旧位置里属于 agentboard 的 Hook 摘掉。只删自己写的条目：别人在同一个文件里
+ * 配的 Hook 必须原样留下。摘完如果整个文件只剩空壳，就连文件一起删——留一个
+ * `{}` 在未跟踪状态下会一直算作源码活动，参与身份计算。
+ */
+function removeLegacyHooks(spec, repoRoot) {
+  const migrated = [];
+  for (const file of spec.legacySettingsPaths?.(repoRoot) ?? []) {
+    if (!fs.existsSync(file)) continue;
+    let settings;
+    try {
+      settings = JSON.parse(fs.readFileSync(file, "utf8"));
+    } catch {
+      // 不是我们写的格式就不碰：宁可留下重复 Hook，也不能损坏别人的配置。
+      continue;
+    }
+    const hooks = settings.hooks;
+    if (!hooks || typeof hooks !== "object") continue;
+    let changed = false;
+    for (const [event, matchers] of Object.entries(hooks)) {
+      if (!Array.isArray(matchers)) continue;
+      const kept = matchers.filter((m) => !JSON.stringify(m).includes("agentboard hook"));
+      if (kept.length === matchers.length) continue;
+      changed = true;
+      if (kept.length) hooks[event] = kept;
+      else delete hooks[event];
+    }
+    if (!changed) continue;
+    if (!Object.keys(hooks).length) delete settings.hooks;
+    if (Object.keys(settings).length) {
+      fs.writeFileSync(file, `${JSON.stringify(settings, null, 2)}\n`);
+    } else {
+      fs.rmSync(file);
+    }
+    migrated.push(file);
+  }
+  return migrated;
 }
 
 function readHookPayload() {
