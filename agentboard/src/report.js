@@ -414,7 +414,9 @@ function sectionAttempts(s) {
            <div class="kv"><span class="k">facts</span><span class="v tone-${cp.facts_status === "succeeded" ? "ok" : "bad"}">${esc(cp.facts_status)}${
              cp.facts_error ? ` — ${esc(cp.facts_error)}` : ""
            }</span></div>
-           <div class="kv"><span class="k">semantic</span><span class="v muted">${esc(cp.semantic_status)}（阶段一不生成）</span></div>
+           <div class="kv"><span class="k">semantic</span><span class="v muted">${esc(cp.semantic_status)}${
+             cp.semantic_status === "not_requested" ? "（阶段一不生成）" : ""
+           }</span></div>
            ${
              cp.facts
                ? `<div class="kv"><span class="k">变更</span><span class="v">${esc(
@@ -446,7 +448,11 @@ function sectionAttempts(s) {
     .join("\n");
   return `<section id="attempts">
   <h2>活跃 Attempt</h2>
-  <p class="note">按 worktree 展示最近一次交接。阶段一的 Checkpoint 只有事实层，没有“下一步”。</p>
+  <p class="note">${
+    s.phase >= 2
+      ? "按 worktree 展示最近一次交接。事实层由程序采集，语义层由模型生成——两者分开显示。"
+      : "按 worktree 展示最近一次交接。阶段一的 Checkpoint 只有事实层，没有“下一步”。"
+  }</p>
   <div class="cards">${cards}</div>
 </section>`;
 }

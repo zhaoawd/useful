@@ -340,7 +340,10 @@ function cmdCheckpoint(cwd, flags) {
   if (r.needs_summarizer) {
     if (flags.sync === true) {
       const row = db.prepare("SELECT * FROM checkpoints WHERE checkpoint_id = ?").get(r.checkpoint_id);
-      summarizeCheckpoint(db, repoId, row);
+      const done = summarizeCheckpoint(db, repoId, row);
+      // 同步执行完再报状态：还打印 "queued" 会让人以为摘要没跑
+      r.semantic_status = done.status === "succeeded" ? "succeeded" : "failed";
+      r.semantic_error = done.error ?? null;
     } else {
       scheduleSummarize(repoId, r, r.last_message, { cwd });
     }
@@ -439,7 +442,7 @@ function semanticLine(db, r) {
     case "succeeded":
       return "Semantic: succeeded";
     case "failed":
-      return "Semantic: FAILED";
+      return `Semantic: FAILED${r.semantic_error ? ` (${r.semantic_error})` : ""}`;
     default:
       return "Semantic: not requested (阶段一，或未开启 semantic)";
   }
