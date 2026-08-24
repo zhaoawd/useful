@@ -716,6 +716,91 @@ test("重装 Hook 不重置测量窗口", () => {
   assert.equal(again, at, "重装不得移动窗口起点");
 });
 
+// ---------------------------------------------------------------- report（15.3）
+test("report：产出 index.html / data.json / assets，且结论与 status 一致", () => {
+  const s = ready("report-basic");
+  s.write("dirty.txt", "x");
+  const out = s.abOk(["report", "--output", "./out"]);
+  assert.ok(out.stdout.includes("index.html"));
+
+  const dir = path.join(s.repo, "out");
+  for (const rel of ["index.html", "data.json", path.join("assets", "report.css")]) {
+    assert.ok(fs.existsSync(path.join(dir, rel)), `缺少 ${rel}`);
+  }
+
+  const data = JSON.parse(fs.readFileSync(path.join(dir, "data.json"), "utf8"));
+  const live = s.attention();
+  // 报告只是渲染层：同一时刻的结论必须与 status 逐项一致，不能自行推导
+  assert.deepEqual(
+    data.attention.map((i) => i.attention_key).sort(),
+    live.map((i) => i.attention_key).sort(),
+    "报告里的 Attention 必须与 status --json 相同",
+  );
+  assert.equal(data.phase, 1);
+  assert.ok(data.not_available_in_phase_1.length, "阶段一缺席的内容必须写明，不能留空栏");
+});
+
+test("report：ad_hoc 记录出现在报告里但标注不参与推导", () => {
+  const s = ready("report-adhoc");
+  s.abOk(["verify", "--criterion", "AC-2", "--ad-hoc", "--", "true"]);
+  s.abOk(["report", "--output", "./out"]);
+  const data = JSON.parse(fs.readFileSync(path.join(s.repo, "out", "data.json"), "utf8"));
+
+  const runs = data.attempts.flatMap((a) => a.runs);
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0].run_kind, "ad_hoc");
+  assert.equal(runs[0].counts_toward_derivation, false, "ad_hoc 不得被算作推导依据");
+
+  const ac = data.attempts.find((a) => a.task).task.criteria[0];
+  assert.notEqual(ac.verification, "passing_current", "临时命令不能形成 passing_current");
+
+  const html = fs.readFileSync(path.join(s.repo, "out", "index.html"), "utf8");
+  assert.ok(html.includes("不参与推导"), "HTML 必须显式标注 ad_hoc 不参与推导");
+});
+
+test("report：报告目录未被 ignore 时，身份影响可见且可处理", () => {
+  const s = ready("report-ignore");
+  const dirty = s.ab(["report", "--output", "./agentboard-report"]);
+  assert.equal(dirty.code, 0);
+  assert.ok(dirty.stderr.includes(".gitignore"), "写进工作区且未 ignore 必须给出警告");
+
+  // 报告目录本身现在就是未跟踪文件，会让已通过的验证过期——这正是警告的理由
+  s.abOk(["verify", "--criterion", "AC-2"]);
+  s.abOk(["report", "--output", "./agentboard-report"]);
+  assert.equal(
+    reasonsOf(s.attention(), "verification_problem").join(),
+    "stale_source",
+    "第二次生成报告改变了未跟踪清单，证据必须过期",
+  );
+
+  s.write(".gitignore", "agentboard-report/\n");
+  s.git(["add", "-A"]);
+  s.git(["commit", "-qm", "ignore report"]);
+  const clean = s.ab(["report", "--output", "./agentboard-report"]);
+  assert.ok(!clean.stderr.includes(".gitignore"), "已 ignore 后不应再警告");
+
+  const outside = s.ab(["report", "--output", path.join(s.root, "outside-report")]);
+  assert.ok(!outside.stderr.includes(".gitignore"), "工作区外的输出目录不该警告");
+});
+
+test("report：Task 文本按 HTML 转义，不注入标记", () => {
+  const s = makeSandbox("report-escape");
+  s.abOk(["init"]);
+  s.abOk([
+    "task",
+    "create",
+    "TASK-X",
+    "--goal",
+    "<script>alert(1)</script>",
+    "--ac",
+    "AC-1=某个可观察行为",
+  ]);
+  s.abOk(["report", "--output", "./out"]);
+  const html = fs.readFileSync(path.join(s.repo, "out", "index.html"), "utf8");
+  assert.ok(!html.includes("<script>alert(1)</script>"), "Task 文本必须转义后再渲染");
+  assert.ok(html.includes("&lt;script&gt;"), "转义后的文本仍应可见");
+});
+
 // ---------------------------------------------------------------- 汇总
 for (const [state, name, err] of results) {
   process.stdout.write(`${state}  ${name}\n`);

@@ -10,6 +10,7 @@ import { createRecipe } from "./recipes.js";
 import { createCheckpoint } from "./checkpoint.js";
 import { runVerification, assertSafeArtifactPath } from "./verify.js";
 import { renderStatus } from "./status.js";
+import { writeReport } from "./report.js";
 import { computeAttention } from "./attention.js";
 import { runDoctor } from "./doctor.js";
 import { collectMetrics, renderMetrics } from "./metrics.js";
@@ -22,6 +23,7 @@ const USAGE = `agentboard — 阶段一（facts-only Checkpoint + 已批准 Reci
   agentboard checkpoint [--provider P] [--session S]
   agentboard verify --criterion <KEY> [--task <ID>] [--ad-hoc -- <命令>]
   agentboard status [--all] [--json]
+  agentboard report [--output <目录>]
 
 设置命令：
   agentboard init [--install-hooks]
@@ -33,7 +35,7 @@ const USAGE = `agentboard — 阶段一（facts-only Checkpoint + 已批准 Reci
   agentboard doctor [--identity-budget]
   agentboard metrics [--since <ISO8601>] [--json]
 
-阶段二命令（report / decide / Claim / Decision）尚未实现，见规格第 6.3 节。
+阶段二命令（decide / Claim / Decision / 语义摘要）尚未实现，见规格第 6.3 节。
 `;
 
 function parseArgs(argv) {
@@ -138,6 +140,8 @@ export async function main(argv) {
       return cmdVerify(cwd, flags, rest);
     case "status":
       return cmdStatus(cwd, flags);
+    case "report":
+      return cmdReport(cwd, flags);
     case "doctor":
       return cmdDoctor(cwd, flags);
     case "metrics":
@@ -174,6 +178,9 @@ function cmdInit(cwd, flags) {
   if (flags["install-hooks"]) {
     const installed = installHooks(cwd, flags.provider === true ? undefined : flags.provider);
     process.stdout.write(`  已安装 Hook: ${installed.provider} → ${installed.settingsPath}\n`);
+    for (const file of installed.migrated ?? []) {
+      process.stdout.write(`  已从旧位置移除 agentboard Hook: ${file}\n`);
+    }
     process.stdout.write("  阶段一只启用 Stop / SessionEnd，且不调用 LLM。\n");
   }
   return 0;
@@ -386,6 +393,35 @@ function cmdStatus(cwd, flags) {
     return 0;
   }
   process.stdout.write(renderStatus(db, repoId, cwd, { all: flags.all === true }));
+  return 0;
+}
+
+/**
+ * 13.9 / 15.3 静态报告。报告只渲染现算的结论，不写入任何状态，
+ * 因此它不影响 Attention 与 acceptance 的判定是否有效。
+ */
+function cmdReport(cwd, flags) {
+  const { db, repoId } = ctx(cwd);
+  const out = flags.output && flags.output !== true ? String(flags.output) : "./agentboard-report";
+  const r = writeReport(db, repoId, cwd, out);
+  const n = r.snapshot.attention.length;
+  process.stdout.write(
+    `报告已生成：${r.indexPath}\n` +
+      `  数据快照: ${r.dataPath}（只读，非业务真源）\n` +
+      `  attention: ${n}  worktrees: ${r.snapshot.attempts.length}\n` +
+      "  不做实时刷新，重新运行 agentboard report 即可得到最新报告。\n",
+  );
+  // 报告目录写在工作区内且未被 ignore，会新增未跟踪文件从而改变源码身份：
+  // 所有证据变 stale_source，最近的 Checkpoint 也不再覆盖当前状态（9.2）。
+  const worktree = currentWorktree(cwd);
+  const rel = path.relative(worktree, r.dir);
+  if (rel && !rel.startsWith("..") && !path.isAbsolute(rel) && !ignoredPaths(worktree, [rel]).size) {
+    process.stderr.write(
+      `\n警告：报告目录 ${rel}/ 位于工作区内且未被 .gitignore 排除。\n` +
+        "它会改变源码身份，使已通过的验证变成 stale_source、Checkpoint 不再覆盖当前状态。\n" +
+        `处理：把 ${rel}/ 加入 .gitignore，或用 --output 写到工作区外。\n`,
+    );
+  }
   return 0;
 }
 

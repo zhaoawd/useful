@@ -46,7 +46,12 @@ agentboard verify --criterion AC-2       # 执行已登记的 Recipe
 agentboard status                        # 只显示需要人处理的事项
 agentboard status --all                  # 加上 Task、现场、acceptance、证据
 agentboard metrics                       # 两周试用的阶段一指标
+agentboard report --output ./out         # 静态页面：index.html + data.json + assets/
 ```
+
+`report` 只是渲染层：页面上的每个结论都由 `computeAttention` 与 `deriveVerification` 在生成时现算，`data.json` 是那一刻的只读快照（规格 15.4），不是新的业务真源。页面不做实时刷新，重新运行即可。
+
+报告目录若写在工作区内且未被 `.gitignore` 排除，会新增未跟踪文件从而改变源码身份——已通过的验证会变成 `stale_source`，Checkpoint 不再覆盖当前状态。`report` 在这种情况下会警告，处理方式是加进 `.gitignore` 或用 `--output` 写到工作区外。
 
 临时命令必须显式声明，且不参与推导：
 
@@ -78,12 +83,13 @@ LLM 语义摘要（Checkpoint 阶段 B）
 Claim（asserted / retracted、key 绑定、binding_unresolved）
 Decision Request / Record 与 decision_required
 attempt_problem / orphaned（依赖 semantic.next）
-report / data.json / 静态 HTML
 第二个 Provider Adapter、SessionStart / StopFailure / PostToolUse
 Commit trailer
 ```
 
 核心承诺仍由阶段一验收：`verify --ad-hoc -- true` 不能形成 `passing_current`（测试场景 3）。
+
+`report` 在规格里也归阶段二（15.3），但它不参与任何状态推导，因此提前实现不影响"阶段一 Queue 是否可信"的验证。页面上的"验收与验证"一块没有 Claim 列，并显式列出阶段一缺席的内容——空栏不能被读成"没有人声称完成"。
 
 ## 实现要点
 
