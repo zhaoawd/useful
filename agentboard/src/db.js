@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { dbPath, repoDir } from "./paths.js";
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 /**
  * 多个 Agent 同时停止是核心场景：Stop Hook 会并发写同一个 SQLite。
@@ -57,6 +57,8 @@ CREATE TABLE attempts (
   first_seen_at TEXT NOT NULL,
   last_seen_at TEXT NOT NULL,
   removed_at TEXT,
+  archived_at TEXT,
+  archived_reason TEXT,
   PRIMARY KEY(repo_id, worktree_path)
 );
 
@@ -68,6 +70,7 @@ CREATE TABLE sessions (
   first_seen_at TEXT NOT NULL,
   last_seen_at TEXT NOT NULL,
   end_reason TEXT,
+  started_at TEXT,
   PRIMARY KEY(provider, session_id)
 );
 
@@ -101,6 +104,7 @@ CREATE TABLE checkpoints (
   semantic_json TEXT,
   semantic_status TEXT NOT NULL,
   semantic_error TEXT,
+  semantic_source_checkpoint_id TEXT,
   created_at TEXT NOT NULL
 );
 
@@ -201,6 +205,36 @@ CREATE INDEX idx_observations_time
   ON attention_observations(observed_at);
 `;
 
+/**
+ * 迁移。阶段二必须能就地升级：试用中的仓库里有真实的 Checkpoint 与证据，
+ * 「删库重来」会把正在测量的窗口一起删掉。
+ *
+ * 只允许**追加**：新增表、新增可空列。任何会改写或丢弃既有事实的迁移都不写在这里，
+ * 因为那等于让升级动作本身成为一次不可见的数据变更。
+ */
+const MIGRATIONS = {
+  2: [
+    "ALTER TABLE attempts ADD COLUMN archived_at TEXT",
+    "ALTER TABLE attempts ADD COLUMN archived_reason TEXT",
+    "ALTER TABLE sessions ADD COLUMN started_at TEXT",
+    "ALTER TABLE checkpoints ADD COLUMN semantic_source_checkpoint_id TEXT",
+  ],
+};
+
+function migrate(db, from, to) {
+  db.exec("BEGIN");
+  try {
+    for (let v = from + 1; v <= to; v++) {
+      for (const sql of MIGRATIONS[v] ?? []) db.exec(sql);
+    }
+    db.exec(`PRAGMA user_version = ${to}`);
+    db.exec("COMMIT");
+  } catch (e) {
+    db.exec("ROLLBACK");
+    throw e;
+  }
+}
+
 export function openDb(repoId, { create = false } = {}) {
   const file = dbPath(repoId);
   if (!create && !fs.existsSync(file)) {
@@ -225,10 +259,12 @@ export function openDb(repoId, { create = false } = {}) {
       db.exec("ROLLBACK");
       throw e;
     }
-  } else if (version !== SCHEMA_VERSION) {
+  } else if (version < SCHEMA_VERSION) {
+    migrate(db, version, SCHEMA_VERSION);
+  } else if (version > SCHEMA_VERSION) {
     throw new Error(
-      `数据库 schema 版本为 ${version}，本程序需要 ${SCHEMA_VERSION}。` +
-        `阶段一不提供迁移；处理：删除 ${repoDir(repoId)} 后重新 init。`,
+      `数据库 schema 版本为 ${version}，本程序只到 ${SCHEMA_VERSION}。` +
+        `处理：升级 agentboard，或删除 ${repoDir(repoId)} 后重新 init（会丢失全部记录）。`,
     );
   }
   return db;

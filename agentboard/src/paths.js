@@ -20,6 +20,15 @@ export function evidenceDir(repoId, verificationId) {
   return path.join(repoDir(repoId), "evidence", verificationId);
 }
 
+/** 旁路摘要器的输入暂存：last_assistant_message 是语义输入，不属于 facts，不进 SQLite。 */
+export function pendingDir(repoId) {
+  return path.join(repoDir(repoId), "pending");
+}
+
+export function pendingInputPath(repoId, checkpointId) {
+  return path.join(pendingDir(repoId), `${checkpointId}.json`);
+}
+
 export function configPath(repoId) {
   return path.join(repoDir(repoId), "config.json");
 }

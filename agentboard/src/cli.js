@@ -11,6 +11,9 @@ import { createCheckpoint } from "./checkpoint.js";
 import { runVerification, assertSafeArtifactPath } from "./verify.js";
 import { renderStatus } from "./status.js";
 import { writeReport } from "./report.js";
+import { loadConfig, updateConfig, phaseOf, semanticEnabled } from "./config.js";
+import { scheduleSummarize, summarizeCheckpoint, pendingCheckpoint } from "./summarize.js";
+import { recordDecision, withdrawDecision, archiveAttempt } from "./decisions.js";
 import { computeAttention } from "./attention.js";
 import { runDoctor } from "./doctor.js";
 import { collectMetrics, renderMetrics } from "./metrics.js";
@@ -35,7 +38,12 @@ const USAGE = `agentboard — 阶段一（facts-only Checkpoint + 已批准 Reci
   agentboard doctor [--identity-budget]
   agentboard metrics [--since <ISO8601>] [--json]
 
-阶段二命令（decide / Claim / Decision / 语义摘要）尚未实现，见规格第 6.3 节。
+阶段二（默认关闭，开启后 rule_version 变为 2）：
+  agentboard phase [--set 1|2] [--semantic on|off]
+  agentboard summarize [--checkpoint <ID>] [--retry]
+  agentboard decide <KEY> --choice <选择> [--reason <理由>] [--withdraw]
+  agentboard attempt archive [--worktree <路径>] [--reason <理由>]
+  agentboard attempt unarchive [--worktree <路径>]
 `;
 
 function parseArgs(argv) {
@@ -142,12 +150,22 @@ export async function main(argv) {
       return cmdStatus(cwd, flags);
     case "report":
       return cmdReport(cwd, flags);
+    case "phase":
+      return cmdPhase(cwd, flags);
+    case "summarize":
+      return cmdSummarize(cwd, flags);
+    case "decide":
+      return cmdDecide(cwd, positional[1], flags);
+    case "attempt":
+      if (sub === "archive") return cmdAttemptArchive(cwd, flags, false);
+      if (sub === "unarchive") return cmdAttemptArchive(cwd, flags, true);
+      throw new Error("用法：agentboard attempt <archive|unarchive> [--worktree <路径>]");
     case "doctor":
       return cmdDoctor(cwd, flags);
     case "metrics":
       return cmdMetrics(cwd, flags);
     case "hook":
-      return handleHookEvent(cwd, sub, flags);
+      return handleHookEvent(cwd, sub, flags, positional.slice(2));
     default:
       throw new Error(`未知命令：${cmd}\n\n${USAGE}`);
   }
@@ -177,7 +195,12 @@ function cmdInit(cwd, flags) {
   );
   if (flags["install-hooks"]) {
     const installed = installHooks(cwd, flags.provider === true ? undefined : flags.provider);
-    process.stdout.write(`  已安装 Hook: ${installed.provider} → ${installed.settingsPath}\n`);
+    process.stdout.write(
+      `  ${installed.changed === false ? "未改动" : "已安装 Hook"}: ${installed.provider} → ${installed.settingsPath}\n` +
+        `  事件: ${(installed.events ?? []).join(", ")}\n`,
+    );
+    if (installed.conflict) process.stdout.write(`  已有配置（未覆盖）: ${installed.conflict}\n`);
+    if (installed.note) process.stdout.write(`  ${installed.note.split("\n").join("\n  ")}\n`);
     for (const file of installed.migrated ?? []) {
       process.stdout.write(`  已从旧位置移除 agentboard Hook: ${file}\n`);
     }
@@ -310,7 +333,18 @@ function cmdCheckpoint(cwd, flags) {
   const r = createCheckpoint(db, repoId, worktree, {
     provider: flags.provider === true ? null : flags.provider ?? null,
     sessionId: flags.session === true ? null : flags.session ?? null,
+    lastMessage: flags.message && flags.message !== true ? String(flags.message) : null,
+    force: flags.force === true,
   });
+  // 摘要走独立进程；--sync 只在测试与手工排查时用，日常路径不能等模型（16.5）
+  if (r.needs_summarizer) {
+    if (flags.sync === true) {
+      const row = db.prepare("SELECT * FROM checkpoints WHERE checkpoint_id = ?").get(r.checkpoint_id);
+      summarizeCheckpoint(db, repoId, row);
+    } else {
+      scheduleSummarize(repoId, r, r.last_message, { cwd });
+    }
+  }
   const lines = [`Checkpoint ${r.checkpoint_id} recorded`];
   lines.push(
     `Task: ${r.task_id ?? "UNASSIGNED"}${r.task_revision_number ? ` (rev ${r.task_revision_number})` : ""}`,
@@ -331,7 +365,7 @@ function cmdCheckpoint(cwd, flags) {
     lines.push(`Facts: FAILED (${r.facts_error})`);
     lines.push("Attention rule output: repository_problem / git_scan_failed");
   }
-  lines.push("Semantic: not requested (phase 1)");
+  lines.push(semanticLine(db, r));
   process.stdout.write(`${lines.join("\n")}\n`);
   return r.facts_status === "succeeded" ? 0 : 1;
 }
@@ -393,6 +427,150 @@ function cmdStatus(cwd, flags) {
     return 0;
   }
   process.stdout.write(renderStatus(db, repoId, cwd, { all: flags.all === true }));
+  return 0;
+}
+
+function semanticLine(db, r) {
+  switch (r.semantic_status) {
+    case "pending":
+      return "Semantic: queued (旁路摘要器已排队，失败会显示 semantic_failed)";
+    case "deduplicated":
+      return `Semantic: deduplicated (输入未变，沿用 ${r.semantic_source_checkpoint_id})`;
+    case "succeeded":
+      return "Semantic: succeeded";
+    case "failed":
+      return "Semantic: FAILED";
+    default:
+      return "Semantic: not requested (阶段一，或未开启 semantic)";
+  }
+}
+
+/** 阶段开关。试用与阶段二开发并行时，这是唯一决定 Queue 用哪套规则的地方。 */
+function cmdPhase(cwd, flags) {
+  const { repoId } = ctx(cwd);
+  const patch = {};
+  if (flags.set !== undefined && flags.set !== true) {
+    const next = Number(flags.set);
+    if (next !== 1 && next !== 2) throw new Error("--set 只能是 1 或 2");
+    patch.phase = next;
+  }
+  if (flags.semantic !== undefined && flags.semantic !== true) {
+    const on = String(flags.semantic) === "on";
+    if (!on && String(flags.semantic) !== "off") throw new Error("--semantic 只能是 on 或 off");
+    patch.semantic = { enabled: on };
+  }
+  if (Object.keys(patch).length) updateConfig(repoId, patch);
+
+  const cfg = loadConfig(repoId);
+  const phase = phaseOf(repoId);
+  process.stdout.write(
+    `阶段: ${phase}   rule_version: ${phase >= 2 ? 2 : 1}\n` +
+      `语义摘要: ${semanticEnabled(repoId) ? "开启" : "关闭"}` +
+      `（摘要器命令: ${(cfg.semantic.command ?? []).join(" ") || "(未配置)"}）\n` +
+      (phase >= 2
+        ? "阶段二 reason 已生效：binding_unresolved / semantic_failed / semantic_missing / orphaned / decision_required。\n" +
+          "attention_observations 里的 rule_version 已变为 2，跨阶段的观测不要混在一起算指标。\n"
+        : "阶段二 reason 全部关闭，Queue 与试用基线保持一致。\n"),
+  );
+  return 0;
+}
+
+function cmdSummarize(cwd, flags) {
+  const { db, repoId, worktree } = ctx(cwd);
+  if (!semanticEnabled(repoId)) {
+    throw new Error(
+      "语义摘要未开启。\n处理：agentboard phase --set 2 --semantic on",
+    );
+  }
+  let row;
+  if (flags.checkpoint && flags.checkpoint !== true) {
+    row = db.prepare("SELECT * FROM checkpoints WHERE checkpoint_id = ?").get(String(flags.checkpoint));
+    if (!row) throw new Error(`没有 Checkpoint ${flags.checkpoint}`);
+  } else if (flags.retry === true) {
+    // 重试针对同一份输入：失败的那个 Checkpoint 才是重试对象
+    row = db
+      .prepare(
+        `SELECT * FROM checkpoints WHERE repo_id = ? AND worktree_path = ?
+            AND semantic_status IN ('failed', 'pending')
+          ORDER BY created_at DESC LIMIT 1`,
+      )
+      .get(repoId, worktree);
+    if (!row) throw new Error("没有失败或排队中的摘要可重试。");
+    if (row.semantic_status === "failed") {
+      db.prepare("UPDATE checkpoints SET semantic_status = 'pending' WHERE checkpoint_id = ?").run(
+        row.checkpoint_id,
+      );
+      row = db.prepare("SELECT * FROM checkpoints WHERE checkpoint_id = ?").get(row.checkpoint_id);
+    }
+  } else {
+    row = pendingCheckpoint(db, repoId, worktree);
+    if (!row) throw new Error("当前 worktree 没有排队中的摘要。");
+  }
+
+  const r = summarizeCheckpoint(db, repoId, row);
+  if (r.status === "succeeded") {
+    const s = r.semantic;
+    process.stdout.write(
+      `Checkpoint ${row.checkpoint_id} 摘要完成\n` +
+        `  summary: ${s.summary}\n` +
+        `  next: ${s.next.join("；") || "（空）"}\n` +
+        `  blockers: ${s.blockers.join("；") || "（空）"}\n` +
+        `  claims: ${s.claims.length}  decisions: ${s.decisions.length}\n` +
+        "摘要是解释，不是事实：它不改变任何验证结论（4.2）。\n",
+    );
+    return 0;
+  }
+  if (r.status === "skipped") {
+    process.stdout.write(`跳过：${row.checkpoint_id} ${r.error}\n`);
+    return 0;
+  }
+  process.stderr.write(
+    `摘要失败：${r.error}\n` +
+      `facts 已经保存，缺的只是解释。重试：agentboard summarize --checkpoint ${row.checkpoint_id}\n`,
+  );
+  return 1;
+}
+
+function cmdDecide(cwd, key, flags) {
+  if (!key) throw new Error("用法：agentboard decide <KEY> --choice <选择> [--reason <理由>]");
+  const { db, repoId } = ctx(cwd);
+  if (flags.withdraw === true) {
+    const n = withdrawDecision(db, repoId, key);
+    process.stdout.write(
+      n
+        ? `已撤回 ${n} 条 ${key} 的决策请求。撤回是显式事实，不靠“后续没再提到”推导。\n`
+        : `没有 ${key} 的待决策请求。\n`,
+    );
+    return 0;
+  }
+  const choice = need(flags, "choice", "选择的结果");
+  const reason = flags.reason && flags.reason !== true ? String(flags.reason) : null;
+  const r = recordDecision(db, repoId, key, choice, reason);
+  if (!r.matched) {
+    throw new Error(
+      `没有 ${key} 的待决策请求。\n` +
+        "决策记录按 decision_key + context_hash 匹配，没有请求就没有可匹配的上下文。",
+    );
+  }
+  process.stdout.write(
+    `已记录决策 ${key} = ${choice}\n` +
+      `  匹配 ${r.matched} 个 context，对应的 decision_required 会随之消失。\n`,
+  );
+  return 0;
+}
+
+function cmdAttemptArchive(cwd, flags, undo) {
+  const { db, repoId, worktree } = ctx(cwd);
+  const target = flags.worktree && flags.worktree !== true ? canonicalPath(String(flags.worktree)) : worktree;
+  const reason = flags.reason && flags.reason !== true ? String(flags.reason) : null;
+  const ok = archiveAttempt(db, repoId, target, undo ? null : reason ?? "explicit");
+  if (!ok) throw new Error(`没有这个 Attempt：${target}`);
+  process.stdout.write(
+    undo
+      ? `${target} 已取消归档，重新参与规则计算。\n`
+      : `${target} 已归档，不再参与 Attention 计算。\n` +
+          "归档只是显式的人工确认，不删除任何 Checkpoint 或证据。\n",
+  );
   return 0;
 }
 

@@ -7,8 +7,13 @@ import { latestRevision, criteriaOf } from "./tasks.js";
 import { deriveVerification, deriveClaim } from "./derive.js";
 import { parseRecipe } from "./recipes.js";
 import { recheckEvidence } from "./evidence.js";
+import { loadConfig, phaseOf, ruleVersion } from "./config.js";
 
-/** 规则版本。规则条件、优先级或抑制关系变化时必须递增（写入 attention_observations）。 */
+/**
+ * 规则版本。规则条件、优先级或抑制关系变化时必须递增（写入 attention_observations）。
+ * 阶段二会启用四个新 reason，因此版本随阶段变化：14.5 要求能区分
+ * “输入变了”和“规则变了”，否则跨越阶段切换的观测无法解释。
+ */
 export const RULE_VERSION = "1";
 
 /** 14.3 的 severity 基线。Claim 只在阶段二把 no_recipe / no_evidence 提到 P0。 */
@@ -80,8 +85,14 @@ function collapseFamily(items) {
 export function applyCrossFamilySuppression(items) {
   const gitFailed = items.some((i) => i.reason === "git_scan_failed");
   if (gitFailed) {
+    // 抑制表只列了三个族：checkpoint_problem 全部、verification_problem 全部、
+    // attempt_problem 除 assignment_conflict 外全部。decision_required 不在表里——
+    // 它是人工决策，与 Git 状态无关，不能因为扫描失败就消失。
     return items.filter(
-      (i) => i.rule_family === "repository_problem" || i.reason === "assignment_conflict",
+      (i) =>
+        i.rule_family === "repository_problem" ||
+        i.rule_family === "decision_required" ||
+        i.reason === "assignment_conflict",
     );
   }
   const budgetBlocked = new Set(
@@ -90,12 +101,14 @@ export function applyCrossFamilySuppression(items) {
   if (!budgetBlocked.size) return items;
   return items.filter((i) => {
     if (!budgetBlocked.has(i.subject.worktree_path)) return true;
-    if (i.reason === "identity_budget_exceeded") return true;
-    if (i.reason === "assignment_conflict") return true;
-    if (i.reason === "unassigned") return true;
-    // invalid_evidence 只校验产物哈希，不依赖工作区身份，因此不被抑制
-    if (i.reason === "invalid_evidence") return true;
-    return false;
+    if (i.rule_family === "verification_problem") {
+      // invalid_evidence 只校验产物哈希，不依赖工作区身份，因此不被抑制
+      return i.reason === "invalid_evidence";
+    }
+    // checkpoint_problem 只抑制 missing_facts：它是"当前身份没有被覆盖"的结论，
+    // 依赖身份计算。binding_unresolved 与 semantic_failed 都不依赖，必须留下。
+    if (i.reason === "missing_facts") return false;
+    return true;
   });
 }
 
@@ -302,10 +315,14 @@ function hasCoveringCheckpoint(db, repoId, worktreePath, stateHash) {
  */
 export function computeAttention(db, repoId, cwd) {
   const raw = [];
-  const inputs = { repo_id: repoId, attempts: [] };
+  const phase = phaseOf(repoId);
+  const config = loadConfig(repoId);
+  // 阶段是规则输入的一部分：同一份事实在阶段一和阶段二下输出不同，
+  // 不放进 input_state_hash 就会看起来像“相同输入产生了不同输出”。
+  const inputs = { repo_id: repoId, phase, attempts: [] };
 
   try {
-    scanWorktrees(db, repoId, cwd);
+    scanWorktrees(db, repoId, cwd, phase);
   } catch (e) {
     if (!(e instanceof G.GitScanError)) throw e;
     raw.push(
@@ -318,7 +335,7 @@ export function computeAttention(db, repoId, cwd) {
         suggested_action: { command: "agentboard doctor" },
       }),
     );
-    return finish(db, raw, inputs);
+    return finish(db, raw, inputs, phase);
   }
 
   const budget = loadBudget(repoId);
@@ -385,7 +402,7 @@ export function computeAttention(db, repoId, cwd) {
       ? evalResult.workspaceContextIdentity.branch
       : null;
     if (!attempt.task_id) {
-      const candidates = assignmentCandidates(db, attempt.worktree_path, branch);
+      const candidates = assignmentCandidates(db, attempt.worktree_path, branch, { phase });
       const distinct = [...new Set(candidates.map((c) => c.task_id))];
       if (hasActivity(db, repoId, attempt.worktree_path, evalResult)) {
         raw.push(
@@ -406,7 +423,7 @@ export function computeAttention(db, repoId, cwd) {
         );
       }
     } else {
-      const candidates = assignmentCandidates(db, attempt.worktree_path, branch);
+      const candidates = assignmentCandidates(db, attempt.worktree_path, branch, { phase });
       const currentRank = ASSIGNMENT_PRIORITY[attempt.assignment_source] ?? 99;
       const conflict = candidates.find(
         (c) => c.task_id !== attempt.task_id && ASSIGNMENT_PRIORITY[c.source] < currentRank,
@@ -505,7 +522,242 @@ export function computeAttention(db, repoId, cwd) {
     }
   }
 
-  return finish(db, raw, inputs);
+  if (phase >= 2) {
+    collectPhase2(db, repoId, raw, inputs, config);
+  }
+
+  return finish(db, raw, inputs, phase);
+}
+
+/**
+ * 阶段二的四个 reason。
+ *
+ * 全部只在 phase = 2 时计算：试用期间把没验证过的规则塞进 Queue，会同时污染
+ * 「已消除项存活时长」和「可行动率」两项指标，而这正是阶段一要测的东西。
+ */
+function collectPhase2(db, repoId, raw, inputs, config) {
+  const attempts = db
+    .prepare(
+      `SELECT * FROM attempts WHERE repo_id = ? AND removed_at IS NULL AND archived_at IS NULL
+        ORDER BY worktree_path`,
+    )
+    .all(repoId);
+
+  const phase2Input = { unresolved_claims: [], checkpoints: [], decisions: [], orphaned: [] };
+  inputs.phase2 = phase2Input;
+
+  // checkpoint_problem / binding_unresolved：必须扫全部未 supersede/retract 的 Claim，
+  // 不能只看最新 Checkpoint——只看最新等于允许“下一次没提到就自动消失”，
+  // 与 5.8 的显式撤回原则冲突。
+  const unresolved = db
+    .prepare(
+      `SELECT c.*, cp.worktree_path, cp.task_id, cp.task_revision_id
+         FROM claims c
+         JOIN checkpoints cp ON cp.checkpoint_id = c.checkpoint_id
+        WHERE cp.repo_id = ?
+          AND c.claim_scope = 'criterion'
+          AND c.criterion_revision_id IS NULL
+          AND c.claim_type = 'asserted'
+          AND c.claim_id NOT IN (SELECT supersedes_claim_id FROM claims
+                                  WHERE supersedes_claim_id IS NOT NULL)
+        ORDER BY c.created_at`,
+    )
+    .all(repoId);
+  for (const claim of unresolved) {
+    const attempt = attempts.find((a) => a.worktree_path === claim.worktree_path);
+    if (!attempt) continue;
+    phase2Input.unresolved_claims.push(claim.claim_id);
+    const keys = availableCriterionKeys(db, claim.task_id);
+    raw.push(
+      item("checkpoint_problem", "attempt", claim.worktree_path, "binding_unresolved", {
+        phase: 2,
+        subject: attemptSubject(repoId, attempt),
+        message: `摘要声称 ${claim.raw_criterion_key} 完成，但当前规格里没有这条验收标准`,
+        why: {
+          claim_id: claim.claim_id,
+          raw_criterion_key: claim.raw_criterion_key,
+          task_revision_id: claim.task_revision_id,
+          available_criterion_keys: keys,
+        },
+        clear_when: [
+          "该 Claim 被显式 retract 或 supersede",
+          "补充对应验收标准后重新生成 Checkpoint",
+        ],
+        suggested_action: { command: `agentboard task revise ${claim.task_id ?? "<task_id>"}` },
+      }),
+    );
+  }
+
+  // checkpoint_problem / semantic_failed 与 semantic_missing：只看每个 attempt 的最新 Checkpoint
+  const pendingThreshold = Number(config.semantic.pending_threshold_ms) || 0;
+  for (const attempt of attempts) {
+    const cp = latestCheckpoint(db, repoId, attempt.worktree_path);
+    if (!cp) continue;
+    phase2Input.checkpoints.push({
+      checkpoint_id: cp.checkpoint_id,
+      semantic_status: cp.semantic_status,
+    });
+    if (cp.semantic_status === "failed") {
+      raw.push(
+        item("checkpoint_problem", "attempt", attempt.worktree_path, "semantic_failed", {
+          phase: 2,
+          subject: attemptSubject(repoId, attempt),
+          message: "事实已记录，但本轮语义交接生成失败；下一步未知",
+          why: {
+            checkpoint_id: cp.checkpoint_id,
+            semantic_error: cp.semantic_error,
+            semantic_input_hash: cp.semantic_input_hash,
+            facts_status: cp.facts_status,
+          },
+          clear_when: ["对相同 semantic_input_hash 成功重试摘要"],
+          suggested_action: { command: "agentboard summarize --retry" },
+        }),
+      );
+    } else if (cp.semantic_status === "pending" && pendingThreshold > 0) {
+      const pendingMs = Date.now() - Date.parse(cp.created_at);
+      if (pendingMs > pendingThreshold) {
+        raw.push(
+          item("checkpoint_problem", "attempt", attempt.worktree_path, "semantic_missing", {
+            phase: 2,
+            subject: attemptSubject(repoId, attempt),
+            message: "语义摘要排队后一直没有结果",
+            why: {
+              checkpoint_id: cp.checkpoint_id,
+              pending_since: cp.created_at,
+              threshold_ms: pendingThreshold,
+            },
+            clear_when: ["摘要完成，或显式放弃该轮摘要"],
+            suggested_action: { command: "agentboard summarize --retry" },
+          }),
+        );
+      }
+    }
+
+    // attempt_problem / orphaned：时间只是合取项之一，还要求有未提交修改且没有下一步
+    const orphan = orphanedCheck(db, repoId, attempt, config);
+    if (orphan) {
+      phase2Input.orphaned.push(attempt.worktree_path);
+      raw.push(
+        item("attempt_problem", "attempt", attempt.worktree_path, "orphaned", {
+          phase: 2,
+          subject: attemptSubject(repoId, attempt),
+          message: "这个 worktree 长期没有活动，改动未提交，也没有记录下一步",
+          why: orphan,
+          clear_when: ["继续工作、提交或清理修改、或显式归档"],
+          suggested_action: {
+            procedure: "继续该 worktree 的工作，或提交/清理后 git worktree remove",
+            inspect_command: `agentboard attempt archive --worktree ${attempt.worktree_path}`,
+          },
+        }),
+      );
+    }
+  }
+
+  // decision_required / pending：失效只能由 withdrawn_at 或 supersedes_request_id 表达
+  const requests = db
+    .prepare(
+      `SELECT * FROM decision_requests
+        WHERE repo_id = ? AND withdrawn_at IS NULL
+          AND request_id NOT IN (SELECT supersedes_request_id FROM decision_requests
+                                  WHERE supersedes_request_id IS NOT NULL)
+        ORDER BY created_at`,
+    )
+    .all(repoId);
+  for (const req of requests) {
+    const decided = db
+      .prepare("SELECT 1 FROM decision_records WHERE decision_key = ? AND context_hash = ?")
+      .get(req.decision_key, req.context_hash);
+    if (decided) continue;
+    phase2Input.decisions.push(req.request_id);
+    const attempt = attempts.find((a) => a.worktree_path === req.worktree_path);
+    raw.push(
+      item("decision_required", "decision", `${req.decision_key}:${req.context_hash}`, "pending", {
+        phase: 2,
+        subject: {
+          repo_id: repoId,
+          worktree_path: req.worktree_path,
+          task_id: attempt?.task_id ?? null,
+          decision_key: req.decision_key,
+          context_hash: req.context_hash,
+        },
+        message: `等待人工决策：${req.question}`,
+        why: {
+          decision_key: req.decision_key,
+          context_hash: req.context_hash,
+          question: req.question,
+          options: safeParse(req.options_json) ?? [],
+          requested_at: req.created_at,
+          checkpoint_id: req.checkpoint_id,
+        },
+        clear_when: ["记录明确决策", "该请求被显式 withdraw 或 supersede"],
+        suggested_action: {
+          command: `agentboard decide ${req.decision_key} --choice <option> --reason <理由>`,
+        },
+      }),
+    );
+  }
+}
+
+function availableCriterionKeys(db, taskId) {
+  if (!taskId) return [];
+  const rev = latestRevision(db, taskId);
+  return rev ? criteriaOf(db, rev.revision_id).map((c) => c.criterion_key) : [];
+}
+
+function safeParse(json) {
+  try {
+    return JSON.parse(json);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * orphaned 的三个合取项：超过阈值无 Agent 活动、存在未提交修改、最新 Checkpoint 的
+ * semantic.next 为空。只满足"时间久"不构成异常（14.6）。
+ *
+ * deduplicated 的 Checkpoint 自己没有 semantic，要追到 semantic_source_checkpoint_id
+ * 指向的那一份，否则去重会把"有下一步"误读成"没有下一步"。
+ */
+function orphanedCheck(db, repoId, attempt, config) {
+  const threshold = Number(config.orphaned.threshold_ms) || 0;
+  if (threshold <= 0) return null;
+
+  const lastSession = db
+    .prepare(
+      `SELECT MAX(last_seen_at) AS at FROM sessions WHERE repo_id = ? AND worktree_path = ?`,
+    )
+    .get(repoId, attempt.worktree_path)?.at;
+  const cp = latestCheckpoint(db, repoId, attempt.worktree_path);
+  const lastActivity = lastSession ?? cp?.created_at ?? attempt.first_seen_at;
+  const idleMs = Date.now() - Date.parse(lastActivity);
+  if (!(idleMs > threshold)) return null;
+
+  const counts = countChanges(attempt.worktree_path);
+  if (counts.changed === 0 && counts.untracked === 0) return null;
+
+  const semantic = resolveSemantic(db, cp);
+  if (semantic && (semantic.next ?? []).length) return null;
+
+  return {
+    last_session_at: lastSession ?? null,
+    last_activity_at: lastActivity,
+    idle_ms: idleMs,
+    threshold_ms: threshold,
+    uncommitted_file_count: counts.changed + counts.untracked,
+    latest_checkpoint_id: cp?.checkpoint_id ?? null,
+  };
+}
+
+function resolveSemantic(db, cp) {
+  if (!cp) return null;
+  let row = cp;
+  if (cp.semantic_status === "deduplicated" && cp.semantic_source_checkpoint_id) {
+    row = db
+      .prepare("SELECT * FROM checkpoints WHERE checkpoint_id = ?")
+      .get(cp.semantic_source_checkpoint_id) ?? cp;
+  }
+  return row.semantic_json ? safeParse(row.semantic_json) : null;
 }
 
 /** “近期存在代码或 Agent 活动”：有未提交变化、有 Session 记录，或已有过 Checkpoint。 */
@@ -529,10 +781,10 @@ function countChanges(worktreePath) {
   }
 }
 
-function finish(db, raw, inputs) {
+function finish(db, raw, inputs, phase = 1) {
   const items = sortItems(applyCrossFamilySuppression(collapseFamily(raw)));
   const inputStateHash = sha256(canonicalJson(inputs));
-  recordObservation(db, items, inputStateHash);
+  recordObservation(db, items, inputStateHash, ruleVersion(phase));
   return { items, inputStateHash };
 }
 
@@ -540,7 +792,7 @@ function finish(db, raw, inputs) {
  * 14.5：只在输出变化时写入。一条记录是整份 Queue 的快照，不是单个事项；
  * 指标计算必须按 attention_key 对相邻快照做 diff。
  */
-export function recordObservation(db, items, inputStateHash) {
+export function recordObservation(db, items, inputStateHash, rule = RULE_VERSION) {
   const outputJson = canonicalJson(items);
   const outputHash = sha256(outputJson);
   const last = db
@@ -552,6 +804,6 @@ export function recordObservation(db, items, inputStateHash) {
     `INSERT INTO attention_observations
        (observation_id, observed_at, rule_version, input_state_hash, output_hash, output_json)
      VALUES (?, ?, ?, ?, ?, ?)`,
-  ).run(id, nowIso(), RULE_VERSION, inputStateHash, outputHash, outputJson);
+  ).run(id, nowIso(), rule, inputStateHash, outputHash, outputJson);
   return id;
 }

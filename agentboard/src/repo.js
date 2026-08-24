@@ -44,11 +44,23 @@ export function exactIdMatch(haystack, taskId) {
   }
 }
 
-/** 从分支名与目录名推导候选关联。阶段一不含 commit_trailer。 */
-export function assignmentCandidates(db, worktreePath, branch) {
+/**
+ * 从 commit trailer、分支名与目录名推导候选关联。
+ * trailer 属于阶段二（12.5），因此只有 phase >= 2 时才参与——否则试用中的
+ * Queue 会因为一个从未验证过的来源改变关联结论。
+ */
+export function assignmentCandidates(db, worktreePath, branch, { phase = 1 } = {}) {
   const tasks = db.prepare("SELECT task_id FROM tasks WHERE archived_at IS NULL").all();
+  const known = new Set(tasks.map((t) => t.task_id));
   const base = path.basename(worktreePath);
   const out = [];
+  if (phase >= 2) {
+    for (const value of trailerTaskIds(worktreePath)) {
+      if (known.has(value)) {
+        out.push({ task_id: value, source: "commit_trailer", evidence: `Agent-Task: ${value}` });
+      }
+    }
+  }
   for (const { task_id } of tasks) {
     if (branch && exactIdMatch(branch, task_id)) {
       out.push({ task_id, source: "exact_branch_task_id", evidence: `branch=${branch}` });
@@ -60,6 +72,19 @@ export function assignmentCandidates(db, worktreePath, branch) {
   return out.sort(
     (a, b) => ASSIGNMENT_PRIORITY[a.source] - ASSIGNMENT_PRIORITY[b.source],
   );
+}
+
+/** 最近提交里出现过的 Agent-Task。取值去重，顺序不重要——候选还要过唯一性检查。 */
+function trailerTaskIds(worktreePath) {
+  try {
+    const seen = new Set();
+    for (const c of G.commitTrailers(worktreePath, "Agent-Task")) {
+      for (const v of c.values) seen.add(v);
+    }
+    return [...seen];
+  } catch {
+    return [];
+  }
 }
 
 export function getAttempt(db, repoId, worktreePath) {
@@ -120,10 +145,10 @@ export function upsertAttempt(db, repoId, worktreePath, patch = {}) {
  * 多项匹配或无匹配都保持 UNASSIGNED，由 attempt_problem / unassigned 显示。
  * 已有关联一律不静默覆盖——冲突由 assignment_conflict 报告，纠正走 task assign。
  */
-export function autoAssign(db, repoId, worktreePath, branch) {
+export function autoAssign(db, repoId, worktreePath, branch, phase = 1) {
   const attempt = getAttempt(db, repoId, worktreePath);
   if (attempt?.task_id) return attempt;
-  const candidates = assignmentCandidates(db, worktreePath, branch);
+  const candidates = assignmentCandidates(db, worktreePath, branch, { phase });
   const distinct = new Set(candidates.map((c) => c.task_id));
   if (distinct.size !== 1) return attempt ?? upsertAttempt(db, repoId, worktreePath);
   const best = candidates[0];
@@ -135,14 +160,14 @@ export function autoAssign(db, repoId, worktreePath, branch) {
 }
 
 /** 扫描全部 worktree，刷新 last_seen / removed_at（12.1）。 */
-export function scanWorktrees(db, repoId, cwd) {
+export function scanWorktrees(db, repoId, cwd, phase = 1) {
   const list = G.worktreeList(cwd);
   const seen = new Set();
   for (const wt of list) {
     const p = canonicalPath(wt.path);
     seen.add(p);
     upsertAttempt(db, repoId, p);
-    autoAssign(db, repoId, p, wt.branch);
+    autoAssign(db, repoId, p, wt.branch, phase);
   }
   const known = db
     .prepare("SELECT worktree_path FROM attempts WHERE repo_id = ? AND removed_at IS NULL")

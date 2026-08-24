@@ -4,6 +4,8 @@ import { evaluate, loadBudget } from "./identity.js";
 import { getAttempt, upsertAttempt } from "./repo.js";
 import { latestRevision } from "./tasks.js";
 import { tx } from "./db.js";
+import { semanticEnabled } from "./config.js";
+import { semanticInputHash } from "./semantic.js";
 
 /**
  * 10.3 阶段 A：确定性事实采集。
@@ -11,7 +13,12 @@ import { tx } from "./db.js";
  * 阶段一到此为止：semantic_status 固定写 not_requested，
  * 因此不会产生 checkpoint_problem / semantic_failed（v1.1 的假失败路径）。
  */
-export function createCheckpoint(db, repoId, worktreePath, { provider, sessionId } = {}) {
+export function createCheckpoint(
+  db,
+  repoId,
+  worktreePath,
+  { provider, sessionId, lastMessage = null, force = false } = {},
+) {
   const now = nowIso();
   upsertAttempt(db, repoId, worktreePath);
   const attempt = getAttempt(db, repoId, worktreePath);
@@ -68,6 +75,17 @@ export function createCheckpoint(db, repoId, worktreePath, { provider, sessionId
   }
 
   const checkpointId = newId("cp");
+
+  // 阶段 B 的计划。阶段一（或未开启语义）恒为 not_requested，因此不产生任何语义失败项。
+  const plan = planSemantic(db, repoId, worktreePath, {
+    enabled: semanticEnabled(repoId),
+    factsStatus,
+    stateHash,
+    lastMessage,
+    verificationIds: facts?.verification_ids ?? [],
+    force,
+  });
+
   // 并发 Stop Hook 会同时写这里，走带重试的写事务（见 db.js）
   tx(db, () => {
     if (gitObservation) {
@@ -84,8 +102,8 @@ export function createCheckpoint(db, repoId, worktreePath, { provider, sessionId
       `INSERT INTO checkpoints
        (checkpoint_id, repo_id, worktree_path, task_id, task_revision_id, provider, session_id,
         workspace_state_hash, semantic_input_hash, facts_json, facts_status, facts_error,
-        semantic_json, semantic_status, semantic_error, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL, 'not_requested', NULL, ?)`,
+        semantic_json, semantic_status, semantic_error, semantic_source_checkpoint_id, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
     ).run(
       checkpointId,
       repoId,
@@ -95,15 +113,24 @@ export function createCheckpoint(db, repoId, worktreePath, { provider, sessionId
       provider ?? null,
       sessionId ?? null,
       stateHash,
+      plan.semanticInputHash,
       canonicalJson(facts),
       factsStatus,
       factsError,
+      plan.semanticJson,
+      plan.semanticStatus,
+      plan.sourceCheckpointId,
       now,
     );
   });
 
   return {
     checkpoint_id: checkpointId,
+    semantic_status: plan.semanticStatus,
+    semantic_input_hash: plan.semanticInputHash,
+    semantic_source_checkpoint_id: plan.sourceCheckpointId,
+    needs_summarizer: plan.semanticStatus === "pending",
+    last_message: lastMessage,
     task_id: attempt?.task_id ?? null,
     task_revision_id: taskRevision?.revision_id ?? null,
     task_revision_number: taskRevision?.revision_number ?? null,
@@ -112,6 +139,58 @@ export function createCheckpoint(db, repoId, worktreePath, { provider, sessionId
     facts_error: factsError,
     availability,
     facts,
+  };
+}
+
+/**
+ * 10.5：Stop 每轮都可能触发，不能每次无条件调模型。
+ * 只有 semantic_input_hash 变化、上次失败或用户 --force 时才排队摘要。
+ *
+ * 命中去重时不复制上一份摘要内容：那会让两个 Checkpoint 看起来各自生成过一次。
+ * 记 deduplicated + semantic_source_checkpoint_id，读的人始终能追到唯一的那一份。
+ */
+function planSemantic(db, repoId, worktreePath, opts) {
+  const none = {
+    semanticStatus: "not_requested",
+    semanticInputHash: null,
+    semanticJson: null,
+    sourceCheckpointId: null,
+  };
+  // facts 都没采到就没有可摘要的输入，此时缺的是事实不是解释（10.4）
+  if (!opts.enabled || opts.factsStatus !== "succeeded") return none;
+
+  const previous = db
+    .prepare(
+      `SELECT * FROM checkpoints WHERE repo_id = ? AND worktree_path = ?
+        ORDER BY created_at DESC LIMIT 1`,
+    )
+    .get(repoId, worktreePath);
+
+  const hash = semanticInputHash({
+    workspaceStateHash: opts.stateHash,
+    lastAssistantMessage: opts.lastMessage,
+    verificationIds: opts.verificationIds,
+  });
+
+  if (!opts.force && previous && previous.semantic_input_hash === hash) {
+    const source =
+      previous.semantic_status === "succeeded"
+        ? previous.checkpoint_id
+        : previous.semantic_source_checkpoint_id;
+    if (source) {
+      return {
+        semanticStatus: "deduplicated",
+        semanticInputHash: hash,
+        semanticJson: null,
+        sourceCheckpointId: source,
+      };
+    }
+  }
+  return {
+    semanticStatus: "pending",
+    semanticInputHash: hash,
+    semanticJson: null,
+    sourceCheckpointId: null,
   };
 }
 

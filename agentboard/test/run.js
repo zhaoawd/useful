@@ -737,7 +737,7 @@ test("report：产出 index.html / data.json / assets，且结论与 status 一�
     "报告里的 Attention 必须与 status --json 相同",
   );
   assert.equal(data.phase, 1);
-  assert.ok(data.not_available_in_phase_1.length, "阶段一缺席的内容必须写明，不能留空栏");
+  assert.ok(data.not_available.length, "阶段一缺席的内容必须写明，不能留空栏");
 });
 
 test("report：ad_hoc 记录出现在报告里但标注不参与推导", () => {
@@ -799,6 +799,481 @@ test("report：Task 文本按 HTML 转义，不注入标记", () => {
   const html = fs.readFileSync(path.join(s.repo, "out", "index.html"), "utf8");
   assert.ok(!html.includes("<script>alert(1)</script>"), "Task 文本必须转义后再渲染");
   assert.ok(html.includes("&lt;script&gt;"), "转义后的文本仍应可见");
+});
+
+// ---------------------------------------------------------------- 阶段二
+/** 一个已进入阶段二、装好假摘要器的沙箱。 */
+function phase2(name, summary) {
+  const s = ready(name);
+  s.useSummarizer(
+    summary ?? {
+      summary: "实现了刷新逻辑",
+      completed: ["新增 RefreshTokenService"],
+      current: [],
+      next: ["补测试"],
+      blockers: [],
+      decisions: [],
+      claims: [],
+    },
+  );
+  return s;
+}
+
+test("schema 迁移：阶段一的库就地升级，既有事实一条不少", () => {
+  const s = ready("migrate");
+  s.abOk(["checkpoint"]);
+  const before = s.query("SELECT checkpoint_id FROM checkpoints");
+  assert.ok(before.length, "先得有数据");
+
+  // 把库退回 v1 的样子：去掉阶段二加的列，版本号改回 1
+  const db = new DatabaseSync(
+    path.join(s.home, "repos", fs.readdirSync(path.join(s.home, "repos"))[0], "board.sqlite"),
+  );
+  db.exec("ALTER TABLE attempts DROP COLUMN archived_at");
+  db.exec("ALTER TABLE attempts DROP COLUMN archived_reason");
+  db.exec("ALTER TABLE sessions DROP COLUMN started_at");
+  db.exec("ALTER TABLE checkpoints DROP COLUMN semantic_source_checkpoint_id");
+  db.exec("PRAGMA user_version = 1");
+  db.close();
+
+  s.abOk(["status"]);
+  assert.deepEqual(
+    s.query("SELECT checkpoint_id FROM checkpoints"),
+    before,
+    "迁移不得丢弃任何既有 Checkpoint",
+  );
+  assert.equal(s.query("PRAGMA user_version")[0].user_version, 2);
+});
+
+test("阶段门禁：默认阶段一不产出阶段二 reason，rule_version 随阶段变化", () => {
+  const s = ready("gate");
+  s.failingSummarizer();
+  s.setConfig({ phase: 1 }); // 语义开着但阶段仍是一
+  s.abOk(["checkpoint"]);
+  assert.equal(
+    s.checkpointsOf(s.repoReal).at(-1).semantic_status,
+    "not_requested",
+    "阶段一必须固定 not_requested，否则会产生阶段二才有的失败项",
+  );
+  assert.equal(
+    s.attention().filter((i) => i.phase === 2).length,
+    0,
+    "阶段一不得出现任何阶段二的项",
+  );
+  assert.equal(s.query("SELECT * FROM attention_observations ORDER BY observed_at").at(-1).rule_version, "1");
+
+  s.abOk(["phase", "--set", "2"]);
+  s.write("x.txt", "x");
+  s.abOk(["status"]);
+  assert.equal(
+    s.query("SELECT * FROM attention_observations ORDER BY observed_at").at(-1).rule_version,
+    "2",
+    "换规则必须换 rule_version，否则跨阶段的观测无法解释（14.5）",
+  );
+});
+
+test("场景 1（阶段二）：facts 与 semantic 分层，语义失败不冒充缺失交接", () => {
+  const s = ready("s1-semantic");
+  s.failingSummarizer();
+  s.setConfig({ phase: 2 });
+  s.write("dirty.txt", "x");
+  s.abOk(["checkpoint", "--sync"]);
+
+  const cp = s.checkpointsOf(s.repoReal).at(-1);
+  assert.equal(cp.facts_status, "succeeded", "语义失败不能影响事实层");
+  assert.equal(cp.semantic_status, "failed");
+  assert.ok(cp.semantic_error, "失败原因必须留下");
+  assert.ok(cp.workspace_state_hash, "覆盖关系只依赖事实层（10.6）");
+
+  const items = reasonsOf(s.attention(), "checkpoint_problem");
+  assert.deepEqual(items, ["semantic_failed"], "事实已在，缺的只是解释");
+});
+
+test("场景 2（阶段二）：Claim 提升 severity，撤回只降级不消除", () => {
+  const s = phase2("s2-claim", {
+    summary: "完成刷新",
+    completed: [],
+    current: [],
+    next: [],
+    blockers: [],
+    decisions: [],
+    claims: [{ criterion: "AC-2", status: "completed", text: "并发只刷新一次" }],
+  });
+  s.abOk(["checkpoint", "--sync"]);
+
+  const claimed = pick(s.attention(), "verification_problem")[0];
+  assert.equal(claimed.reason, "no_evidence");
+  assert.equal(claimed.severity, "P0", "有 asserted Claim 时必须提升到 P0");
+  assert.ok(claimed.message.includes("已声称完成"), `文案未改写：${claimed.message}`);
+
+  // 撤回：severity 降回 P1，但项不消失——Recipe 仍在，仍然没有证据
+  s.useSummarizer({
+    summary: "撤回",
+    completed: [],
+    current: [],
+    next: [],
+    blockers: [],
+    decisions: [],
+    claims: [{ criterion: "AC-2", status: "retracted", text: "并发路径还没做" }],
+  });
+  s.write("more.txt", "x");
+  s.abOk(["checkpoint", "--sync"]);
+
+  const after = pick(s.attention(), "verification_problem")[0];
+  assert.ok(after, "撤回 Claim 不能让 no_evidence 消失");
+  assert.equal(after.reason, "no_evidence");
+  assert.equal(after.severity, "P1", "撤回只把 severity 降回原值");
+  assert.ok(!after.message.includes("已声称完成"));
+});
+
+test("场景 2（阶段二）：未绑定的 Claim 保留原始 key，缺席不等于撤回", () => {
+  const s = phase2("s2-binding", {
+    summary: "完成",
+    completed: [],
+    current: [],
+    next: [],
+    blockers: [],
+    decisions: [],
+    claims: [{ criterion: "AC-9", status: "completed", text: "AC-9 完成了" }],
+  });
+  s.abOk(["checkpoint", "--sync"]);
+
+  const claim = s.query("SELECT * FROM claims")[0];
+  assert.equal(claim.raw_criterion_key, "AC-9", "原始 key 不得丢失");
+  assert.equal(claim.criterion_revision_id, null);
+
+  const unresolved = pick(s.attention(), "checkpoint_problem").filter(
+    (i) => i.reason === "binding_unresolved",
+  );
+  assert.equal(unresolved.length, 1);
+  assert.deepEqual(unresolved[0].why.available_criterion_keys, ["AC-2"]);
+
+  // 新 Checkpoint 不再提到 AC-9：该项必须仍然存在
+  s.useSummarizer({
+    summary: "继续",
+    completed: [],
+    current: [],
+    next: [],
+    blockers: [],
+    decisions: [],
+    claims: [],
+  });
+  s.write("a.txt", "1");
+  s.abOk(["checkpoint", "--sync"]);
+  assert.equal(
+    pick(s.attention(), "checkpoint_problem").filter((i) => i.reason === "binding_unresolved").length,
+    1,
+    "缺席不等于撤回（5.8）",
+  );
+
+  // 显式撤回后才消失
+  s.useSummarizer({
+    summary: "撤回",
+    completed: [],
+    current: [],
+    next: [],
+    blockers: [],
+    decisions: [],
+    claims: [{ criterion: "AC-9", status: "retracted", text: "认错" }],
+  });
+  s.write("b.txt", "1");
+  s.abOk(["checkpoint", "--sync"]);
+  assert.equal(
+    pick(s.attention(), "checkpoint_problem").filter((i) => i.reason === "binding_unresolved").length,
+    0,
+    "显式 retract 后该项必须消失",
+  );
+});
+
+test("semantic_input_hash：输入不变不重复调用模型，--force 可以强制", () => {
+  const s = phase2("dedupe");
+  s.write("dirty.txt", "x");
+  s.abOk(["checkpoint", "--sync"]);
+  const first = s.checkpointsOf(s.repoReal).at(-1);
+  assert.equal(first.semantic_status, "succeeded");
+
+  // 输入完全没变：不该再调一次模型
+  s.abOk(["checkpoint", "--sync"]);
+  const second = s.checkpointsOf(s.repoReal).at(-1);
+  assert.equal(second.semantic_status, "deduplicated");
+  assert.equal(second.semantic_source_checkpoint_id, first.checkpoint_id, "必须能追到唯一那一份");
+  assert.equal(second.semantic_json, null, "去重不复制内容，否则看起来像各自生成过一次");
+
+  s.abOk(["checkpoint", "--sync", "--force"]);
+  assert.equal(s.checkpointsOf(s.repoReal).at(-1).semantic_status, "succeeded", "--force 必须重新生成");
+});
+
+test("摘要是解释不是事实：语义成功不改变任何验证结论", () => {
+  const s = phase2("layering", {
+    summary: "全都做完了",
+    completed: ["AC-2 完成"],
+    current: [],
+    next: [],
+    blockers: [],
+    decisions: [],
+    claims: [{ criterion: "AC-2", status: "completed", text: "做完了" }],
+  });
+  s.abOk(["checkpoint", "--sync"]);
+  const v = pick(s.attention(), "verification_problem")[0];
+  assert.equal(v.reason, "no_evidence", "自报完成不能变成通过（7.6）");
+  assert.equal(
+    s.query("SELECT COUNT(*) AS n FROM verification_runs")[0].n,
+    0,
+    "摘要不得凭空产生验证记录",
+  );
+});
+
+test("decision_required：摘要提出决策，decide 后消失，context 变化开新请求", () => {
+  const s = phase2("decision", {
+    summary: "卡住了",
+    completed: [],
+    current: [],
+    next: [],
+    blockers: ["等确认"],
+    decisions: [{ key: "refresh-token-replay", question: "是否允许重放", options: ["允许", "禁止"] }],
+    claims: [],
+  });
+  s.abOk(["checkpoint", "--sync"]);
+
+  const pending = pick(s.attention(), "decision_required");
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].severity, "P0");
+  assert.equal(pending[0].why.decision_key, "refresh-token-replay");
+
+  // 同一 context 再来一次：不能变成两条
+  s.write("x.txt", "1");
+  s.abOk(["checkpoint", "--sync", "--force"]);
+  assert.equal(pick(s.attention(), "decision_required").length, 1, "相同 context 只保留一条 current 请求");
+
+  s.abOk(["decide", "refresh-token-replay", "--choice", "禁止", "--reason", "安全策略"]);
+  assert.equal(pick(s.attention(), "decision_required").length, 0, "记录决策后该项必须消失");
+
+  // 问题变了 = context 变了：旧决策不适用，必须重新出现
+  s.useSummarizer({
+    summary: "又卡住了",
+    completed: [],
+    current: [],
+    next: [],
+    blockers: [],
+    decisions: [
+      { key: "refresh-token-replay", question: "是否允许跨设备重放", options: ["允许", "禁止"] },
+    ],
+    claims: [],
+  });
+  s.write("y.txt", "1");
+  s.abOk(["checkpoint", "--sync"]);
+  const again = pick(s.attention(), "decision_required");
+  assert.equal(again.length, 1, "context 变化后旧决策不该继续生效");
+  assert.notEqual(again[0].why.context_hash, pending[0].why.context_hash);
+
+  const rows = s.query("SELECT * FROM decision_requests ORDER BY created_at");
+  assert.equal(rows.length, 2);
+  assert.equal(rows[1].supersedes_request_id, rows[0].request_id, "旧请求必须被显式作废（5.11）");
+});
+
+test("decision_required：withdraw 是显式事实，不靠“没再提到”推导", () => {
+  const s = phase2("decision-withdraw", {
+    summary: "卡住",
+    completed: [],
+    current: [],
+    next: [],
+    blockers: [],
+    decisions: [{ key: "k1", question: "选哪个", options: [] }],
+    claims: [],
+  });
+  s.abOk(["checkpoint", "--sync"]);
+  assert.equal(pick(s.attention(), "decision_required").length, 1);
+
+  s.useSummarizer({
+    summary: "继续",
+    completed: [],
+    current: [],
+    next: [],
+    blockers: [],
+    decisions: [],
+    claims: [],
+  });
+  s.write("z.txt", "1");
+  s.abOk(["checkpoint", "--sync"]);
+  assert.equal(
+    pick(s.attention(), "decision_required").length,
+    1,
+    "后续摘要没再提到，不构成关闭理由",
+  );
+
+  s.abOk(["decide", "k1", "--withdraw"]);
+  assert.equal(pick(s.attention(), "decision_required").length, 0);
+});
+
+test("orphaned：三个合取项同时成立才报，显式归档后消失", () => {
+  const s = phase2("orphaned", {
+    summary: "停在半路",
+    completed: [],
+    current: [],
+    next: [],
+    blockers: [],
+    decisions: [],
+    claims: [],
+  });
+  s.setConfig({ orphaned: { threshold_ms: 1 } });
+  s.write("wip.txt", "未提交");
+  s.abOk(["checkpoint", "--sync"]);
+
+  let items = pick(s.attention(), "attempt_problem").filter((i) => i.reason === "orphaned");
+  assert.equal(items.length, 1, "超时 + 有未提交修改 + 没有下一步");
+  assert.ok(items[0].why.threshold_ms, "阈值必须在 why 里显示实际值（14.3）");
+
+  // 有下一步就不是 orphaned——时间只是合取项之一
+  s.useSummarizer({
+    summary: "停在半路",
+    completed: [],
+    current: [],
+    next: ["接着写 refresh"],
+    blockers: [],
+    decisions: [],
+    claims: [],
+  });
+  s.write("wip2.txt", "x");
+  s.abOk(["checkpoint", "--sync"]);
+  assert.equal(
+    pick(s.attention(), "attempt_problem").filter((i) => i.reason === "orphaned").length,
+    0,
+    "有 next 时不得判为 orphaned",
+  );
+
+  // 回到没有下一步，然后显式归档
+  s.useSummarizer({
+    summary: "又停下了",
+    completed: [],
+    current: [],
+    next: [],
+    blockers: [],
+    decisions: [],
+    claims: [],
+  });
+  s.write("wip3.txt", "x");
+  s.abOk(["checkpoint", "--sync"]);
+  assert.equal(
+    pick(s.attention(), "attempt_problem").filter((i) => i.reason === "orphaned").length,
+    1,
+  );
+  s.abOk(["attempt", "archive", "--reason", "确认放弃"]);
+  assert.equal(
+    pick(s.attention(), "attempt_problem").filter((i) => i.reason === "orphaned").length,
+    0,
+    "显式归档是清除条件",
+  );
+  assert.ok(s.checkpointsOf(s.repoReal).length, "归档不删除任何历史事实");
+});
+
+test("commit trailer：注入可解析，且只在阶段二参与关联", () => {
+  const s = ready("trailer");
+  s.abOk(["init", "--install-hooks", "--provider", "git"]);
+  s.write("f.txt", "1");
+  s.git(["add", "-A"]);
+  s.git(["commit", "-qm", "带 trailer 的提交"]);
+
+  const msg = s.git(["log", "-1", "--format=%B"]);
+  assert.ok(msg.includes("Agent-Task: TASK-142"), `trailer 未注入：${msg}`);
+  assert.ok(msg.includes("Agent-Worktree:"));
+
+  // 新 worktree：分支名和目录名都认不出 Task，只有 trailer 能认出
+  const wt = s.addWorktree("wt-x", "feature-x");
+  s.abOk(["status"], { cwd: wt.path });
+  assert.equal(s.attemptRow(wt.path).task_id, null, "阶段一不看 trailer");
+
+  s.abOk(["phase", "--set", "2"]);
+  s.abOk(["status"], { cwd: wt.path });
+  const row = s.attemptRow(wt.path);
+  assert.equal(row.task_id, "TASK-142", "阶段二应能从 trailer 恢复关联");
+  assert.equal(row.assignment_source, "commit_trailer");
+});
+
+test("codex 适配器：argv 传参、已有 notify 不覆盖", () => {
+  const s = ready("codex");
+  const codexHome = path.join(s.root, "codex-home");
+  fs.mkdirSync(codexHome, { recursive: true });
+  const cfg = path.join(codexHome, ".codex", "config.toml");
+  fs.mkdirSync(path.dirname(cfg), { recursive: true });
+  fs.writeFileSync(cfg, 'notify = ["/usr/local/bin/other-tool"]\n');
+
+  const r = s.ab(["init", "--install-hooks", "--provider", "codex"], {
+    env: { ...s.env, HOME: codexHome },
+  });
+  assert.equal(r.code, 0);
+  assert.equal(
+    fs.readFileSync(cfg, "utf8"),
+    'notify = ["/usr/local/bin/other-tool"]\n',
+    "Codex 只允许一个 notify，绝不能覆盖用户已有的集成",
+  );
+  assert.ok(r.stdout.includes("转发") || r.stderr.includes("转发"), "必须给出处理方式");
+
+  // notify 的 payload 走 argv，字段名也不同
+  const payload = JSON.stringify({
+    type: "agent-turn-complete",
+    "turn-id": "turn_1",
+    "last-assistant-message": "我改完了 refresh 逻辑",
+    cwd: s.repo,
+  });
+  s.abOk(["hook", "codex-notify", payload]);
+  const session = s.query("SELECT * FROM sessions WHERE provider = 'codex'")[0];
+  assert.ok(session, "Codex 的 turn-id 应记为 session");
+  assert.equal(session.session_id, "turn_1");
+});
+
+test("跨族抑制：阶段二的项按 14.2 的表，不多抑制也不少抑制", () => {
+  const budget = applyCrossFamilySuppression([
+    { rule_family: "attempt_problem", reason: "identity_budget_exceeded", subject: { worktree_path: "/w" } },
+    { rule_family: "checkpoint_problem", reason: "missing_facts", subject: { worktree_path: "/w" } },
+    { rule_family: "checkpoint_problem", reason: "semantic_failed", subject: { worktree_path: "/w" } },
+    { rule_family: "checkpoint_problem", reason: "binding_unresolved", subject: { worktree_path: "/w" } },
+    { rule_family: "verification_problem", reason: "stale_source", subject: { worktree_path: "/w" } },
+    { rule_family: "verification_problem", reason: "invalid_evidence", subject: { worktree_path: "/w" } },
+  ]).map((i) => i.reason);
+  assert.deepEqual(
+    budget.sort(),
+    ["binding_unresolved", "identity_budget_exceeded", "invalid_evidence", "semantic_failed"].sort(),
+    "身份预算只抑制 missing_facts 与非 invalid_evidence 的验证项",
+  );
+
+  const gitFailed = applyCrossFamilySuppression([
+    { rule_family: "repository_problem", reason: "git_scan_failed", subject: {} },
+    { rule_family: "checkpoint_problem", reason: "semantic_failed", subject: { worktree_path: "/w" } },
+    { rule_family: "decision_required", reason: "pending", subject: { worktree_path: "/w" } },
+  ]).map((i) => i.reason);
+  assert.deepEqual(
+    gitFailed.sort(),
+    ["git_scan_failed", "pending"].sort(),
+    "人工决策与 Git 状态无关，不该被扫描失败抑制",
+  );
+});
+
+test("摘要器输出不合格时算失败，不写半份摘要", () => {
+  const s = ready("bad-output");
+  s.useSummarizer("这不是 JSON");
+  s.write("x.txt", "1");
+  s.abOk(["checkpoint", "--sync"]);
+  const cp = s.checkpointsOf(s.repoReal).at(-1);
+  assert.equal(cp.semantic_status, "failed");
+  assert.equal(cp.semantic_json, null, "结构不对就不能落库");
+  assert.ok(cp.semantic_error.includes("unparseable_output"));
+
+  // 同一份输入重试：成功后 semantic_failed 消失
+  s.useSummarizer({
+    summary: "好了",
+    completed: [],
+    current: [],
+    next: [],
+    blockers: [],
+    decisions: [],
+    claims: [],
+  });
+  s.abOk(["summarize", "--retry"]);
+  assert.equal(s.checkpointsOf(s.repoReal).at(-1).semantic_status, "succeeded");
+  assert.equal(
+    pick(s.attention(), "checkpoint_problem").filter((i) => i.reason === "semantic_failed").length,
+    0,
+  );
 });
 
 // ---------------------------------------------------------------- 汇总

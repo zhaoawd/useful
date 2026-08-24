@@ -7,6 +7,7 @@ import { deriveVerification } from "./derive.js";
 import { evaluate, loadBudget } from "./identity.js";
 import { currentRecipe, parseRecipe } from "./recipes.js";
 import { nowIso } from "./ids.js";
+import { phaseOf } from "./config.js";
 
 /**
  * 15.3 静态报告。
@@ -22,14 +23,21 @@ import { nowIso } from "./ids.js";
 const SCHEMA = "agentboard.report/1";
 
 /** 阶段一缺席的报告内容，如实列出而不是留空（4.3 fail-visible）。 */
-const PHASE2_ABSENT = [
+const PHASE1_ABSENT = [
   "Claim（Agent 自报完成）——依赖语义摘要，阶段一不采集",
   "Checkpoint 语义层（做了什么 / 下一步 / 阻塞）——阶段一 semantic_status = not_requested",
   "Decision Request / Record——阶段二",
   "Session 存活状态——阶段一只接 Stop / SessionEnd，只能显示最近活动",
 ];
 
+/** 阶段二也仍然没有的东西。空栏必须有解释，否则会被读成“没有这回事”。 */
+const PHASE2_ABSENT = [
+  "Session 心跳——只有 SessionStart / SessionEnd，能说“开始了且未收到结束”，不能说“此刻仍在运行”",
+  "摘要的正确性——摘要是模型生成的解释，任何结论仍以 Verification 为准（4.2）",
+];
+
 export function collectSnapshot(db, repoId, cwd) {
+  const phase = phaseOf(repoId);
   const { items, inputStateHash } = computeAttention(db, repoId, cwd);
   const budget = loadBudget(repoId);
   const repoRow = db.prepare("SELECT * FROM repositories WHERE repo_id = ?").get(repoId);
@@ -41,7 +49,7 @@ export function collectSnapshot(db, repoId, cwd) {
 
   return {
     schema: SCHEMA,
-    phase: 1,
+    phase,
     generated_at: nowIso(),
     rule_version: RULE_VERSION,
     input_state_hash: inputStateHash,
@@ -54,7 +62,7 @@ export function collectSnapshot(db, repoId, cwd) {
     sessions_recent: db.prepare("SELECT COUNT(*) AS n FROM sessions WHERE repo_id = ?").get(repoId).n,
     attention: items,
     attempts,
-    not_available_in_phase_1: PHASE2_ABSENT,
+    not_available: phase >= 2 ? PHASE2_ABSENT : PHASE1_ABSENT,
   };
 }
 
@@ -73,6 +81,7 @@ function describeAttempt(db, repoId, attempt, budget) {
     workspace_state_hash: evalResult.workspaceStateHash ?? null,
     git: gitScene(worktree),
     latest_checkpoint: latestCheckpoint(db, repoId, worktree),
+    claims: criterionClaims(db, repoId, worktree),
     task: null,
     runs: recentRuns(db, repoId, worktree),
   };
@@ -178,8 +187,40 @@ function latestCheckpoint(db, repoId, worktree) {
     facts_error: cp.facts_error,
     semantic_status: cp.semantic_status,
     workspace_state_hash: cp.workspace_state_hash,
+    semantic_source_checkpoint_id: cp.semantic_source_checkpoint_id ?? null,
+    semantic: parseJson(cp.semantic_json),
     facts,
   };
+}
+
+/**
+ * 该 worktree 上所有仍然成立的 Claim。
+ * 撤回是显式事实：这里按 5.8 只排除被 retract 或 supersede 的，
+ * 不做“最新 Checkpoint 没提到就当撤回”的推导。
+ */
+function criterionClaims(db, repoId, worktree) {
+  return db
+    .prepare(
+      `SELECT c.claim_id, c.raw_criterion_key, c.criterion_revision_id, c.claim_type,
+              c.claim_text, c.created_at
+         FROM claims c
+         JOIN checkpoints cp ON cp.checkpoint_id = c.checkpoint_id
+        WHERE cp.repo_id = ? AND cp.worktree_path = ?
+          AND c.claim_type = 'asserted'
+          AND c.claim_id NOT IN (SELECT supersedes_claim_id FROM claims
+                                  WHERE supersedes_claim_id IS NOT NULL)
+        ORDER BY c.created_at`,
+    )
+    .all(repoId, worktree);
+}
+
+function parseJson(text) {
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
 }
 
 function recentRuns(db, repoId, worktree) {
@@ -263,7 +304,9 @@ export function renderHtml(snap) {
 <header class="top">
   <div>
     <h1>AgentBoard — ${esc(s.repository.name)}</h1>
-    <p class="sub">阶段一（facts-only）· 生成于 ${esc(s.generated_at)} · 静态快照，不自动刷新</p>
+    <p class="sub">${s.phase >= 2 ? "阶段二（含语义摘要）" : "阶段一（facts-only）"} · 生成于 ${esc(
+      s.generated_at,
+    )} · 静态快照，不自动刷新</p>
   </div>
   <div class="tally">
     <span class="pill ${s.attention.length ? "bad" : "ok"}">attention ${s.attention.length}</span>
@@ -284,7 +327,7 @@ ${sectionGit(s)}
   在当前源码身份和当前 criterion revision 上执行并通过。它<strong>不</strong>表示验收标准描述的行为已经成立。</p>
   <p class="muted">rule_version ${esc(s.rule_version)} · input_state_hash ${esc(String(s.input_state_hash).slice(0, 16))}
   · 数据快照见同目录 <code>data.json</code>（只读，非业务真源）</p>
-  <p class="muted">阶段一未提供：${s.not_available_in_phase_1.map((x) => esc(x)).join("；")}</p>
+  <p class="muted">${s.phase >= 2 ? "阶段二仍未提供" : "阶段一未提供"}：${s.not_available.map((x) => esc(x)).join("；")}</p>
 </footer>
 </body>
 </html>
@@ -341,6 +384,27 @@ function fmtWhy(v) {
   return v;
 }
 
+/** 语义层单独成块并标注来源：读的人必须能一眼分清事实与解释（4.2）。 */
+function semanticBlock(cp) {
+  if (cp.semantic_status === "failed") {
+    return `<div class="kv"><span class="k">semantic</span><span class="v tone-bad">FAILED — ${esc(
+      cp.semantic_error,
+    )}<div class="muted small">事实已记录，缺的只是解释</div></span></div>`;
+  }
+  const sem = cp.semantic;
+  if (!sem) return "";
+  const list = (label, arr) =>
+    arr?.length
+      ? `<div class="kv"><span class="k">${label}</span><span class="v">${esc(arr.join("；"))}</span></div>`
+      : "";
+  return `<div class="semantic">
+    <div class="kv"><span class="k">summary</span><span class="v">${esc(sem.summary)}</span></div>
+    ${list("completed", sem.completed)}${list("current", sem.current)}
+    ${list("next", sem.next)}${list("blockers", sem.blockers)}
+    <p class="muted small">以上由模型生成，是解释不是事实；任何结论仍以 Verification 为准。</p>
+  </div>`;
+}
+
 function sectionAttempts(s) {
   const cards = s.attempts
     .map((a) => {
@@ -362,7 +426,8 @@ function sectionAttempts(s) {
              cp.provider
                ? `<div class="kv"><span class="k">来源</span><span class="v">${esc(cp.provider)}${cp.session_id ? ` / ${esc(cp.session_id)}` : ""}</span></div>`
                : ""
-           }`
+           }
+           ${semanticBlock(cp)}`
         : `<p class="empty">没有 Checkpoint。这个 worktree 上的代码变化没有结构化交接。</p>`;
       return `<article class="card">
   <h3>${esc(a.worktree_path)}</h3>
@@ -386,6 +451,12 @@ function sectionAttempts(s) {
 </section>`;
 }
 
+function claimBadge(a, criterionRevisionId) {
+  const hit = (a.claims ?? []).find((c) => c.criterion_revision_id === criterionRevisionId);
+  if (!hit) return '<span class="muted small">—</span>';
+  return `<span class="badge warn">asserted</span><div class="muted small">${esc(hit.claim_text)}</div>`;
+}
+
 function sectionAcceptance(s) {
   const withTask = s.attempts.filter((a) => a.task);
   if (!withTask.length) {
@@ -402,6 +473,7 @@ function sectionAcceptance(s) {
           return `<tr>
   <td class="mono nowrap">${esc(c.criterion_key)}</td>
   <td>${esc(c.behavior)}</td>
+  ${s.phase >= 2 ? `<td>${claimBadge(a, c.criterion_revision_id)}</td>` : ""}
   <td><span class="badge ${tone}">${esc(c.verification)}</span><div class="muted small">${esc(
     VERIFICATION_LABEL[c.verification] ?? "",
   )}</div></td>
@@ -447,7 +519,9 @@ function sectionAcceptance(s) {
   <h3>${esc(a.task.task_id)} <span class="muted">rev ${esc(a.task.revision_number)}</span></h3>
   <p class="goal">${esc(a.task.goal)}</p>
   <div class="tablewrap"><table>
-    <thead><tr><th>AC</th><th>可观察行为</th><th>验证状态</th><th>当前 Recipe</th><th>选中的记录</th></tr></thead>
+    <thead><tr><th>AC</th><th>可观察行为</th>${
+      s.phase >= 2 ? "<th>Claim</th>" : ""
+    }<th>验证状态</th><th>当前 Recipe</th><th>选中的记录</th></tr></thead>
     <tbody>${rows}</tbody>
   </table></div>
   ${
@@ -464,7 +538,11 @@ function sectionAcceptance(s) {
     .join("\n");
   return `<section id="acceptance">
   <h2>验收与验证</h2>
-  <p class="note">阶段一没有 Claim 列：Claim 由语义摘要提取，属于阶段二。这里只有 current / stale / invalid。</p>
+  <p class="note">${
+    s.phase >= 2
+      ? "Claim 是 Agent 的陈述，不是结论：它只提升 severity 与改写文案，永远不能让某条 AC 变成通过（7.6）。"
+      : "阶段一没有 Claim 列：Claim 由语义摘要提取，属于阶段二。这里只有 current / stale / invalid。"
+  }</p>
   ${blocks}
 </section>`;
 }

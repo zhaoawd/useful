@@ -189,6 +189,33 @@ export function currentBranch(cwd) {
   return r.code === 0 ? r.stdout.toString("utf8").trim() : null;
 }
 
+/**
+ * 12.5 Commit trailer 解析。
+ * 用 `%(trailers:key=...)` 让 Git 自己解析，不手写正则去切 commit message——
+ * trailer 的折行与续行规则不该在这里重新实现一遍。
+ */
+export function commitTrailers(cwd, key, limit = 30) {
+  const r = git(
+    ["log", `-${limit}`, "--format=%H%x1f%(trailers:key=" + key + ",valueonly,separator=%x1e)%x1d"],
+    cwd,
+    { allowFail: true },
+  );
+  if (r.code !== 0) return [];
+  return r.stdout
+    .toString("utf8")
+    .split("\x1d")
+    .map((entry) => entry.replace(/^\n/, ""))
+    .filter(Boolean)
+    .map((entry) => {
+      const [sha, values] = entry.split("\x1f");
+      return {
+        sha,
+        values: (values ?? "").split("\x1e").map((v) => v.trim()).filter(Boolean),
+      };
+    })
+    .filter((c) => c.sha);
+}
+
 /** 本轮新增 commit：相对 upstream 或 base。没有比较基准时返回 null。 */
 export function commitsAhead(cwd, baseRef) {
   if (!baseRef) return null;

@@ -5,6 +5,7 @@ import { canonicalPath } from "./paths.js";
 import { loadBudget, evaluate } from "./identity.js";
 import { computeAttention } from "./attention.js";
 import { hooksInstalledAt } from "./hooks.js";
+import { phaseOf } from "./config.js";
 
 /**
  * 18.2 阶段一指标的读出口。
@@ -295,17 +296,74 @@ export function collectMetrics(db, repoId, cwd, { since = null, provider = "clau
         .get(repoId, since).n
     : db.prepare("SELECT COUNT(*) AS n FROM checkpoints WHERE repo_id = ?").get(repoId).n;
 
+  // 窗口里混了两个 rule_version，说明中途换过规则：生命周期与可行动率跨越规则变更，
+  // 不能当成同一套规则下的观测来读（14.5）。
+  const ruleVersions = [...new Set(rows.map((r) => r.rule_version))];
+
   return {
     since,
     since_source: sinceSource,
     hooks_installed_at: installedAt,
     provider,
+    phase: phaseOf(repoId),
+    rule_versions: ruleVersions,
     hook_coverage: hook,
     facts_coverage: coverage,
     checkpoints: checkpointCount,
     observations: rows.length,
     lifecycle: diffSnapshots(rows),
     actionability: actionability(rows),
+    semantic: semanticMetrics(db, repoId, since),
+  };
+}
+
+/**
+ * 18.2 阶段二指标里程序能算的那部分：摘要成败，以及 next / blocker / decision 的
+ * 非空率。"可执行"没法自动判断——一句无意义的 next 同样非空，因此这里只报非空率，
+ * 并明确写出它不等于完整率。
+ */
+function semanticMetrics(db, repoId, since) {
+  const rows = since
+    ? db
+        .prepare(
+          `SELECT semantic_status, semantic_json FROM checkpoints
+            WHERE repo_id = ? AND created_at >= ? AND semantic_status != 'not_requested'`,
+        )
+        .all(repoId, since)
+    : db
+        .prepare(
+          `SELECT semantic_status, semantic_json FROM checkpoints
+            WHERE repo_id = ? AND semantic_status != 'not_requested'`,
+        )
+        .all(repoId);
+  if (!rows.length) return { requested: 0 };
+
+  const byStatus = {};
+  let withNext = 0;
+  let withBlocker = 0;
+  let withDecision = 0;
+  let succeeded = 0;
+  for (const r of rows) {
+    byStatus[r.semantic_status] = (byStatus[r.semantic_status] ?? 0) + 1;
+    if (r.semantic_status !== "succeeded") continue;
+    succeeded += 1;
+    let sem;
+    try {
+      sem = JSON.parse(r.semantic_json);
+    } catch {
+      continue;
+    }
+    if ((sem.next ?? []).length) withNext += 1;
+    if ((sem.blockers ?? []).length) withBlocker += 1;
+    if ((sem.decisions ?? []).length) withDecision += 1;
+  }
+  return {
+    requested: rows.length,
+    by_status: byStatus,
+    succeeded,
+    with_next: withNext,
+    with_blockers: withBlocker,
+    with_decisions: withDecision,
   };
 }
 
@@ -313,13 +371,19 @@ export function renderMetrics(m) {
   const L = [];
   const pct = (a, b) => (b === 0 ? "n/a" : `${((a / b) * 100).toFixed(0)}%`);
 
-  L.push("AgentBoard 阶段一指标");
+  L.push(`AgentBoard 指标（阶段 ${m.phase ?? 1}）`);
   L.push(
     m.since
       ? `窗口: ${m.since} 起` +
           (m.since_source === "hooks_installed_at" ? "（Hook 安装时刻，默认）" : "")
       : "窗口: 全部历史（Hook 尚未安装，覆盖率分母含安装前的历史会话，仅供参考）",
   );
+  if ((m.rule_versions ?? []).length > 1) {
+    L.push(
+      `警告: 窗口内出现多个 rule_version（${m.rule_versions.join(", ")}）。` +
+        "中途换过规则，下面的生命周期与可行动率跨越了规则变更，不能当成同一套规则的观测。",
+    );
+  }
   L.push("");
 
   L.push("假设 A — Agent 停止时能自动留下事实记录");
@@ -393,6 +457,25 @@ export function renderMetrics(m) {
   }
   L.push("");
 
+  if (m.semantic?.requested) {
+    const s2 = m.semantic;
+    L.push("");
+    L.push("阶段二 — 语义摘要");
+    L.push(
+      `  摘要请求: ${s2.requested}  ` +
+        Object.entries(s2.by_status ?? {})
+          .map(([k, v]) => `${k}=${v}`)
+          .join("  "),
+    );
+    if (s2.succeeded) {
+      L.push(
+        `  非空率: next ${s2.with_next}/${s2.succeeded} (${pct(s2.with_next, s2.succeeded)})  ` +
+          `blockers ${s2.with_blockers}/${s2.succeeded}  decisions ${s2.with_decisions}/${s2.succeeded}`,
+      );
+      L.push("  口径: 只统计字段非空。“可执行”无法自动判断——一句无意义的 next 同样非空。");
+    }
+  }
+  L.push("");
   L.push("无法自动测量（需人工判断，见 18.2）");
   L.push("  Verification 状态正确率: 抽查 status --all 的判定是否与实际相符");
   L.push("  Queue 信任度: 是否开始习惯性跳过某类项");

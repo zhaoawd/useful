@@ -36,7 +36,7 @@ export function makeSandbox(name) {
     const r = spawnSync(process.execPath, [BIN, ...args], {
       cwd: opts.cwd ?? repo,
       encoding: "utf8",
-      env,
+      env: opts.env ?? env,
       input: opts.input ?? "",
     });
     return { code: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
@@ -59,11 +59,48 @@ export function makeSandbox(name) {
     fs.writeFileSync(p, content);
   };
 
-  const setBudget = (budget) => {
-    const repoIds = fs.readdirSync(path.join(home, "repos"));
-    const cfg = path.join(home, "repos", repoIds[0], "config.json");
-    fs.writeFileSync(cfg, `${JSON.stringify({ identity_budget: budget }, null, 2)}\n`);
+  /** 合并写入仓库配置，不覆盖已有键。 */
+  const setConfig = (patch) => {
+    const file = configFile();
+    let cfg = {};
+    try {
+      cfg = JSON.parse(fs.readFileSync(file, "utf8"));
+    } catch {
+      /* 还没有配置文件 */
+    }
+    const merge = (a, b) => {
+      const out = { ...a };
+      for (const [k, v] of Object.entries(b)) {
+        out[k] = v && typeof v === "object" && !Array.isArray(v) ? merge(a[k] ?? {}, v) : v;
+      }
+      return out;
+    };
+    fs.writeFileSync(file, `${JSON.stringify(merge(cfg, patch), null, 2)}\n`);
   };
+
+  /**
+   * 装一个假的旁路摘要器。测试不能依赖真实模型：输出必须可预期，
+   * 而且 CI 里不该有网络调用。fixture 覆盖的是"解析 + 落库 + 规则"，
+   * 模型本身的质量不是这里能验证的东西。
+   */
+  const useSummarizer = (output) => {
+    const file = path.join(root, `summarizer-${Math.random().toString(36).slice(2)}.json`);
+    fs.writeFileSync(file, typeof output === "string" ? output : JSON.stringify(output));
+    setConfig({
+      phase: 2,
+      semantic: { enabled: true, command: ["sh", "-c", `cat >/dev/null; cat ${file}`] },
+    });
+    return file;
+  };
+
+  const failingSummarizer = (code = 3) => {
+    setConfig({
+      phase: 2,
+      semantic: { enabled: true, command: ["sh", "-c", `cat >/dev/null; exit ${code}`] },
+    });
+  };
+
+  const setBudget = (budget) => setConfig({ identity_budget: budget });
 
   const evidencePathFor = (verificationId) => {
     const repoIds = fs.readdirSync(path.join(home, "repos"));
@@ -141,6 +178,9 @@ export function makeSandbox(name) {
     attention,
     write,
     setBudget,
+    setConfig,
+    useSummarizer,
+    failingSummarizer,
     configFile,
     evidencePathFor,
     query,

@@ -4,6 +4,7 @@ import { latestRevision, criteriaOf } from "./tasks.js";
 import { deriveVerification } from "./derive.js";
 import { evaluate, loadBudget } from "./identity.js";
 import { currentRecipe, parseRecipe } from "./recipes.js";
+import { phaseOf } from "./config.js";
 
 /** 15.1 终端默认输出：只显示 Attention 和必要上下文。 */
 export function renderStatus(db, repoId, cwd, { all = false } = {}) {
@@ -11,7 +12,8 @@ export function renderStatus(db, repoId, cwd, { all = false } = {}) {
   const lines = [];
 
   const repoName = repoLabel(cwd);
-  lines.push(`AgentBoard — ${repoName}`);
+  const phase = phaseOf(repoId);
+  lines.push(`AgentBoard — ${repoName}${phase >= 2 ? "  [阶段二]" : ""}`);
 
   const attempts = db
     .prepare("SELECT * FROM attempts WHERE repo_id = ? AND removed_at IS NULL ORDER BY worktree_path")
@@ -19,10 +21,21 @@ export function renderStatus(db, repoId, cwd, { all = false } = {}) {
   const recentSessions = db
     .prepare("SELECT COUNT(*) AS n FROM sessions WHERE repo_id = ?")
     .get(repoId).n;
-  // 阶段一只接 Stop / SessionEnd，没有 SessionStart 与心跳，
-  // 因此只能说“最近有过会话活动”，不能声称某个 Session 此刻仍在运行（16.2）。
+  // 阶段一只接 Stop / SessionEnd，没有 SessionStart 与心跳，因此只能说“最近有过
+  // 会话活动”。阶段二有了 SessionStart，才能说某个 Session 开始了且尚未结束——
+  // 但仍然没有心跳，所以是 "open"（未收到结束事件）而不是 "alive"（16.2 / 15.1）。
+  const openSessions =
+    phase >= 2
+      ? db
+          .prepare(
+            "SELECT COUNT(*) AS n FROM sessions WHERE repo_id = ? AND started_at IS NOT NULL AND end_reason IS NULL",
+          )
+          .get(repoId).n
+      : null;
   lines.push(
-    `worktrees: ${attempts.length} | recent sessions: ${recentSessions} | attention: ${items.length}`,
+    `worktrees: ${attempts.length} | recent sessions: ${recentSessions}` +
+      (openSessions === null ? "" : ` (open: ${openSessions})`) +
+      ` | attention: ${items.length}`,
   );
   lines.push("");
 
@@ -52,7 +65,7 @@ export function renderStatus(db, repoId, cwd, { all = false } = {}) {
     }
   }
 
-  if (all) lines.push(...renderAll(db, repoId, attempts));
+  if (all) lines.push(...renderAll(db, repoId, attempts, phase));
   return lines.join("\n").replace(/\n+$/, "\n");
 }
 
@@ -90,7 +103,7 @@ function shortSha(sha) {
 }
 
 /** 15.2 `--all`：在 Attention 之外展示 Task、现场、acceptance 与证据。 */
-function renderAll(db, repoId, attempts) {
+function renderAll(db, repoId, attempts, phase = 1) {
   const lines = ["", "ALL WORKTREES", ""];
   const budget = loadBudget(repoId);
   for (const attempt of attempts) {
@@ -114,6 +127,7 @@ function renderAll(db, repoId, attempts) {
         ? `  latest checkpoint: ${cp.checkpoint_id} facts=${cp.facts_status} semantic=${cp.semantic_status} @ ${cp.created_at}`
         : "  latest checkpoint: (none)",
     );
+    if (phase >= 2 && cp) lines.push(...semanticLines(db, cp));
 
     if (attempt.task_id) {
       const rev = latestRevision(db, attempt.task_id);
@@ -149,6 +163,44 @@ function renderAll(db, repoId, attempts) {
     lines.push("");
   }
   return lines;
+}
+
+/**
+ * 15.2 的 completed / current / next。
+ * 语义层与事实层分开显示，并标注它是解释而非事实——4.2 的分层如果只体现在
+ * 数据库里而不体现在输出上，读的人还是会把摘要当结论。
+ */
+function semanticLines(db, cp) {
+  let row = cp;
+  if (cp.semantic_status === "deduplicated" && cp.semantic_source_checkpoint_id) {
+    row = db.prepare("SELECT * FROM checkpoints WHERE checkpoint_id = ?").get(cp.semantic_source_checkpoint_id) ?? cp;
+  }
+  if (row.semantic_status === "failed") {
+    return [`    semantic: FAILED (${row.semantic_error}) — 事实已在，缺的只是解释`];
+  }
+  if (!row.semantic_json) return [];
+  let sem;
+  try {
+    sem = JSON.parse(row.semantic_json);
+  } catch {
+    return ["    semantic: (无法解析)"];
+  }
+  const out = [`    summary: ${sem.summary}  (模型生成的解释，不是事实)`];
+  const list = (label, arr) => {
+    if (arr?.length) out.push(`    ${label}: ${arr.join("；")}`);
+  };
+  list("completed", sem.completed);
+  list("current", sem.current);
+  list("next", sem.next);
+  list("blockers", sem.blockers);
+  if (sem.claims?.length) {
+    out.push(
+      `    claims: ${sem.claims
+        .map((c) => `${c.raw_criterion_key}=${c.claim_type}${c.criterion_revision_id ? "" : " (未绑定)"}`)
+        .join("；")}`,
+    );
+  }
+  return out;
 }
 
 function repoLabel(cwd) {

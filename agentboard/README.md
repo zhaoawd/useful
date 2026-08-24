@@ -74,9 +74,58 @@ agentboard verify --criterion AC-2 --ad-hoc -- npm test
 
 `git_scan_failed` 抑制其余全部（`assignment_conflict` 除外）；`identity_budget_exceeded` 抑制同一 attempt 的下游项（`invalid_evidence` 除外，产物哈希校验不依赖工作区身份）。
 
+## 阶段二（默认关闭）
+
+阶段二能力已经实现，但**默认不生效**。原因是试用与开发同时进行：阶段二的新 reason 一旦无条件进入 Queue，正在测量的「已消除项存活时长」和「可行动率」就混进了从未验证过的规则，而这正是阶段一要测的东西。
+
+```bash
+agentboard phase                      # 看当前阶段与摘要器配置
+agentboard phase --set 2              # 打开阶段二规则（rule_version 变为 2）
+agentboard phase --set 2 --semantic on  # 再打开语义摘要
+```
+
+开启后新增四个 reason：`binding_unresolved`、`semantic_failed`、`semantic_missing`、`orphaned`，以及 `decision_required / pending`；`no_recipe` 与 `no_evidence` 在存在 asserted Claim 时提升到 P0。`rule_version` 随之变为 `2`，`metrics` 会在窗口内出现多个 rule_version 时给出警告——跨规则变更的生命周期数据不能当成同一套规则的观测。
+
+### 语义摘要是旁路的
+
+Checkpoint 只把 `semantic_status` 置为 `pending` 并留下输入，摘要由独立进程执行（`agentboard summarize`）。Hook 路径上不等任何模型，摘要失败也只落在 `semantic_error` 里。
+
+```bash
+agentboard summarize              # 处理当前 worktree 排队中的摘要
+agentboard summarize --retry      # 对同一份输入重试上次失败的那个
+agentboard checkpoint --sync      # 同步执行（测试与排查用，日常路径不要）
+```
+
+摘要器是一条可替换的外部命令，默认 `claude -p --model claude-haiku-4-5-20251001`，读 stdin 的 prompt、往 stdout 写 JSON。换模型、换供应商或降级只改配置里的 `semantic.command`。输出结构不合格一律算失败——宁可显示 `semantic_failed`，也不写半份摘要。
+
+### 摘要是解释，不是事实
+
+Claim 只做两件事：把 `no_recipe` / `no_evidence` 的 severity 提到 P0，以及把文案改成「已声称完成，但……」。它**不**改变激活条件，也**不**单独构成清除条件——撤回 Claim 只把 severity 降回原值，`no_evidence` 本身仍然成立（测试「场景 2」）。
+
+撤回必须是显式事实：`claim_type = retracted` + `supersedes_claim_id`。系统不采用「新 Checkpoint 没提到，因此自动撤回」——LLM 漏写一个字段就会错误关闭 Attention。Decision Request 同理，失效只能由 `withdrawn_at` 或 `supersedes_request_id` 表达。
+
+### 去重与规格的一处偏离
+
+10.5 的 `semantic_input_hash` 公式含 `previous_checkpoint_id`。但每生成一个 Checkpoint 这个指针就前进一格，哈希必然变化，去重永远不会命中——而 10.5 存在的理由恰恰是「Stop 可能每轮触发，不能每次无条件调用 LLM」。实现里只取真正决定摘要内容的三项：`workspace_state_hash`、`last_assistant_message`、`verification_ids`。命中去重时记 `deduplicated` 与 `semantic_source_checkpoint_id`，不复制上一份内容——复制会让两个 Checkpoint 看起来各自生成过一次。
+
+### 第二个 Provider 与 Commit trailer
+
+```bash
+agentboard init --install-hooks --provider codex   # Codex 的 notify（payload 走 argv）
+agentboard init --install-hooks --provider git     # prepare-commit-msg 注入 trailer
+```
+
+Codex 只支持**一个** `notify` 程序。已经配置过别的程序时不覆盖，只打印如何写转发脚本——覆盖等于静默拆掉用户已有的集成。
+
+Trailer 注入用 `git interpret-trailers`，解析用 `%(trailers:key=…)`，都不自己拼字符串或写正则。阶段二起 `Agent-Task` trailer 参与关联推导（`assignment_source = commit_trailer`，优先级仅次于显式 assign），因此数据库丢失后仍能从提交历史恢复关联。
+
+### 数据库迁移
+
+阶段二把 schema 升到 v2，就地追加四个可空列。迁移只允许**追加**：任何会改写或丢弃既有事实的迁移都不写在里面，否则升级动作本身就成了一次不可见的数据变更。试用中的仓库直接升级，Checkpoint 与证据一条不动。
+
 ## 阶段一没有的东西
 
-阶段一**不存在 Claim 与 Decision Request**——两者都由语义摘要提取，而阶段一不调用 LLM，也不提供手工入口。因此以下内容属于阶段二：
+阶段一**不存在 Claim 与 Decision Request**——两者都由语义摘要提取，而阶段一不调用 LLM，也不提供手工入口。以下内容只在 `agentboard phase --set 2` 之后生效：
 
 ```text
 LLM 语义摘要（Checkpoint 阶段 B）
@@ -86,6 +135,8 @@ attempt_problem / orphaned（依赖 semantic.next）
 第二个 Provider Adapter、SessionStart / StopFailure / PostToolUse
 Commit trailer
 ```
+
+即使在阶段二，仍然没有 Session 心跳：只有 SessionStart / SessionEnd，能说"开始了且未收到结束"（`open`），不能说"此刻仍在运行"。
 
 核心承诺仍由阶段一验收：`verify --ad-hoc -- true` 不能形成 `passing_current`（测试场景 3）。
 
