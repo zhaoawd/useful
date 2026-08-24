@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { newId, nowIso, sha256, canonicalJson } from "./ids.js";
 import { tx } from "./db.js";
 import { loadConfig } from "./config.js";
-import { latestRevision, criteriaOf } from "./tasks.js";
+import { criteriaOf } from "./tasks.js";
 
 /**
  * 10.3 阶段 B：语义摘要。
@@ -27,12 +27,20 @@ const SEMANTIC_FIELDS = ["summary", "completed", "current", "next", "blockers", 
  * 摘要内容的三项：源码状态、最后一条消息、当前验证记录。三者都没变时重新调用模型
  * 只会得到同一份摘要。
  */
-export function semanticInputHash({ workspaceStateHash, lastAssistantMessage, verificationIds }) {
+export function semanticInputHash({
+  workspaceStateHash,
+  lastAssistantMessage,
+  verificationIds,
+  taskRevisionId,
+}) {
   return sha256(
     canonicalJson({
       workspace_state_hash: workspaceStateHash ?? null,
       last_assistant_message: lastAssistantMessage ?? null,
       verification_ids: verificationIds ?? [],
+      // Task 规格进 prompt（目标与全部验收标准），因此它也决定摘要内容。
+      // 漏掉它会让「只改了规格」的那一轮去重到旧规格下生成的摘要。
+      task_revision_id: taskRevisionId ?? null,
     }),
   );
 }
@@ -162,11 +170,13 @@ export function runSummarizer(repoId, prompt) {
  * 8.3 的 key 绑定：raw_criterion_key → criterion_revision_id。
  * 解析失败时保留原始 key 并留下未绑定的 Claim，禁止静默丢弃或写 NULL 丢掉原始值。
  */
-function resolveCriterionKey(db, taskId, rawKey) {
-  if (!taskId) return null;
-  const rev = latestRevision(db, taskId);
-  if (!rev) return null;
-  const hit = criteriaOf(db, rev.revision_id).find((c) => c.criterion_key === rawKey);
+function resolveCriterionKey(db, checkpoint, rawKey) {
+  // 必须用 Checkpoint 当时绑定的 revision，不能读 latestRevision：
+  // 摘要是异步的，期间完全可能执行过 task revise。读最新版会把「基于旧规格作出的
+  // 陈述」绑到一条它从没见过的验收标准上。
+  const revisionId = checkpoint.task_revision_id;
+  if (!revisionId) return null;
+  const hit = criteriaOf(db, revisionId).find((c) => c.criterion_key === rawKey);
   return hit ? hit.criterion_revision_id : null;
 }
 
@@ -199,7 +209,7 @@ export function applySemantic(db, repoId, checkpoint, semantic) {
     const now = nowIso();
     const claims = [];
     for (const c of semantic.claims) {
-      const criterionRevisionId = resolveCriterionKey(db, checkpoint.task_id, c.criterion);
+      const criterionRevisionId = resolveCriterionKey(db, checkpoint, c.criterion);
       const claimId = newId("clm");
       if (c.status === "retracted") {
         const target = latestAssertedClaim(db, {

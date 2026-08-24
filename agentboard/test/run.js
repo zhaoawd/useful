@@ -1276,6 +1276,140 @@ test("摘要器输出不合格时算失败，不写半份摘要", () => {
   );
 });
 
+// ---------------------------------------------------------------- 审查回归
+test("未跟踪的符号链接必须改变源码身份", () => {
+  const s = ready("symlink");
+  s.abOk(["verify", "--criterion", "AC-2"]);
+  assert.equal(pick(s.attention(), "verification_problem").length, 0, "先得是通过状态");
+
+  fs.symlinkSync("src.txt", path.join(s.repo, "link.txt"));
+  // Git 会把它报成未跟踪；lstat().isFile() 为 false，按文件类型跳过就会让
+  // 新增一个符号链接完全不改变身份，已通过的验证仍然是 passing_current
+  assert.equal(
+    reasonsOf(s.attention(), "verification_problem").join(),
+    "stale_source",
+    "新增未跟踪符号链接必须使证据过期",
+  );
+
+  s.abOk(["verify", "--criterion", "AC-2"]);
+  fs.rmSync(path.join(s.repo, "link.txt"));
+  fs.symlinkSync("check.sh", path.join(s.repo, "link.txt"));
+  assert.equal(
+    reasonsOf(s.attention(), "verification_problem").join(),
+    "stale_source",
+    "改向另一个目标同样是内容变化",
+  );
+});
+
+test("Codex 顶层 notify 不能被写进别的 TOML 表", () => {
+  const s = ready("codex-toml");
+  const codexHome = path.join(s.root, "codex-home2");
+  const cfg = path.join(codexHome, ".codex", "config.toml");
+  fs.mkdirSync(path.dirname(cfg), { recursive: true });
+  // 文件以一个表结束：直接追加会变成 features.notify，Codex 根本读不到
+  fs.writeFileSync(cfg, "model = \"gpt-5\"\n\n[features]\nweb_search = true\n");
+
+  s.abOk(["init", "--install-hooks", "--provider", "codex"], {
+    env: { ...s.env, HOME: codexHome },
+  });
+  const text = fs.readFileSync(cfg, "utf8");
+  const notifyAt = text.indexOf("notify =");
+  const tableAt = text.indexOf("[features]");
+  assert.ok(notifyAt >= 0, "应当写入 notify");
+  assert.ok(notifyAt < tableAt, `notify 必须在第一个表头之前，实际：\n${text}`);
+  assert.ok(text.includes("web_search = true"), "原有配置不得丢失");
+});
+
+test("Codex 的会话是 thread-id，不是 turn-id", () => {
+  const s = ready("codex-thread");
+  const turn = (id) =>
+    JSON.stringify({
+      type: "agent-turn-complete",
+      "thread-id": "thr_1",
+      "turn-id": id,
+      "last-assistant-message": "m",
+      cwd: s.repo,
+    });
+  s.abOk(["hook", "codex-notify", turn("turn_1")]);
+  s.abOk(["hook", "codex-notify", turn("turn_2")]);
+  const rows = s.query("SELECT * FROM sessions WHERE provider = 'codex'");
+  assert.equal(rows.length, 1, "同一会话的多轮不能算成多个 Session");
+  assert.equal(rows[0].session_id, "thr_1");
+});
+
+test("去重键含 Task Revision：只改规格也要重新摘要", () => {
+  const s = phase2("dedupe-revision");
+  s.write("dirty.txt", "x");
+  s.abOk(["checkpoint", "--sync"]);
+  assert.equal(s.checkpointsOf(s.repoReal).at(-1).semantic_status, "succeeded");
+  s.abOk(["checkpoint", "--sync"]);
+  assert.equal(s.checkpointsOf(s.repoReal).at(-1).semantic_status, "deduplicated");
+
+  // 源码与最后消息都没变，只改了规格：prompt 里的验收标准变了，必须重新摘要
+  s.abOk(["task", "revise", "TASK-142", "--ac", "AC-2=改写后的可观察行为"]);
+  s.abOk(["checkpoint", "--sync"]);
+  assert.equal(
+    s.checkpointsOf(s.repoReal).at(-1).semantic_status,
+    "succeeded",
+    "规格变化必须让去重失效，否则会沿用基于旧规格的摘要",
+  );
+});
+
+test("Claim 绑定到 Checkpoint 记录的 revision，而不是绑到最新", () => {
+  const s = phase2("claim-revision", {
+    summary: "完成",
+    completed: [],
+    current: [],
+    next: [],
+    blockers: [],
+    decisions: [],
+    claims: [{ criterion: "AC-2", status: "completed", text: "做完了" }],
+  });
+  s.write("x.txt", "1");
+  const before = s.query("SELECT * FROM acceptance_criterion_revisions")[0];
+
+  // 先建 Checkpoint（此时绑定的是 rev1），再改规格，最后才跑摘要——
+  // 摘要是异步的，这个顺序在真实使用中随时可能发生
+  s.abOk(["checkpoint"]);
+  const cp = s.checkpointsOf(s.repoReal).at(-1);
+  s.abOk(["task", "revise", "TASK-142", "--ac", "AC-2=改写后的可观察行为"]);
+  s.abOk(["summarize", "--checkpoint", cp.checkpoint_id]);
+
+  const claim = s.query("SELECT * FROM claims")[0];
+  assert.equal(
+    claim.criterion_revision_id,
+    before.criterion_revision_id,
+    "陈述基于旧规格作出，就必须绑在旧规格上",
+  );
+  const current = s
+    .query("SELECT * FROM acceptance_criterion_revisions")
+    .find((c) => c.criterion_revision_id !== before.criterion_revision_id);
+  assert.ok(current, "应当已经产生新 revision");
+  // 新 revision 还没有 Recipe，因此是 no_recipe（基线 P2）。关键是它没有被
+  // 提升到 P0：基于旧规格作出的陈述不能给新规格的项加权。
+  const v = pick(s.attention(), "verification_problem")[0];
+  assert.equal(v.reason, "no_recipe");
+  assert.equal(v.severity, "P2", "旧规格上的 Claim 不该给新规格的项加权");
+  assert.ok(!v.message.includes("已声称完成"), "文案也不该改写");
+});
+
+test("归档只影响阶段二规则，命令输出必须说清这一点", () => {
+  const s = ready("archive-scope");
+  s.write("dirty.txt", "x");
+  assert.ok(
+    pick(s.attention(), "checkpoint_problem").some((i) => i.reason === "missing_facts"),
+  );
+  const out = s.abOk(["attempt", "archive", "--reason", "放弃"]);
+  assert.ok(
+    pick(s.attention(), "checkpoint_problem").some((i) => i.reason === "missing_facts"),
+    "归档不得让阶段一的事实缺口消失",
+  );
+  assert.ok(
+    out.stdout.includes("阶段一规则不受影响"),
+    `输出不能宣称“不再参与 Attention 计算”：\n${out.stdout}`,
+  );
+});
+
 // ---------------------------------------------------------------- 汇总
 for (const [state, name, err] of results) {
   process.stdout.write(`${state}  ${name}\n`);

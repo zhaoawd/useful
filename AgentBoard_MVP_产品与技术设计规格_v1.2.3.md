@@ -4,18 +4,40 @@
 
 | 文档项 | 内容 |
 |---|---|
-| 版本 | v1.2.2（两周试用规格，分阶段实施） |
+| 版本 | v1.2.3（两周试用规格，分阶段实施） |
 | 日期 | 2026-08-24 |
-| 状态 | 阶段一已实现，规格与实现一致 |
+| 状态 | 阶段一已实现并在试用中；阶段二已实现，由仓库配置默认关闭 |
 | 目标用户 | 长时间使用 AI 编程 Agent 推进 Git 项目的个人开发者或小团队 |
-| 核心交付 | 阶段一：`checkpoint`、`verify`、`status` 三个日常主命令，`recipe create` 一个设置命令，一个 Provider Hook，SQLite 数据库 |
+| 核心交付 | 阶段一：`checkpoint`、`verify`、`status` 三个日常主命令，`recipe create` 一个设置命令，一个 Provider Hook，SQLite 数据库。阶段二：语义摘要、Claim、Decision、`report`、第二个 Provider、Commit trailer |
 | 相对既往版本的变化 | 见第 0 章 |
 | 参考实现 | `agentboard/`（Node ESM + `node:sqlite`，零依赖，要求 Node ≥ 22） |
-| 阶段一验收 | 第 18 章场景 1、3–16，共 24 项自动化测试 |
+| 阶段一验收 | 第 18 章场景 1（facts 部分）、3–16 |
+| 阶段二验收 | 第 18 章场景 1（semantic 部分）、场景 2，以及阶段门禁、schema 迁移、去重、Decision 生命周期、trailer 关联、Provider 适配 |
+| 自动化测试 | 45 项（`node agentboard/test/run.js`） |
 
 # 0. 修订说明
 
-## 0.1 v1.2.1 → v1.2.2
+## 0.1 v1.2.2 → v1.2.3
+
+阶段二实现完成后的实现回写。本轮**没有**改变任何产品承诺或判定算法，只把三类事实写回规格：实现中发现的一处公式矛盾、阶段二上线所需的两个新机制、以及 20.8 中已经关闭的缺口。
+
+### 一、10.5 去重公式的矛盾（已修正公式）
+
+原公式含 `previous_checkpoint_id`。该指针在每次生成 Checkpoint 后必然前进一格，因此哈希每轮都变，去重永远不会命中——与 10.5 存在的理由（“Stop 可能每轮触发，不能每次无条件调用 LLM”）直接冲突。公式收敛为真正决定摘要内容的三项。详见 10.5。
+
+### 二、阶段切换必须是显式开关，不是发布动作
+
+原规格默认“阶段一验收通过后进入阶段二”，隐含一次不可回退的切换。但试用与阶段二开发实际是并行的：阶段二的新 reason 一旦无条件进入 Queue，正在测量的「已消除项存活时长」与「可行动率」就混入了从未验证过的规则，而这恰是阶段一要测的东西。因此阶段归属改为仓库配置项，默认 1，`rule_version` 随之变化。详见 6.6。
+
+### 三、schema 需要就地迁移
+
+原实现明确“阶段一不提供迁移”，处理方式是删库重建。进入阶段二时试用仓库里已有真实的 Checkpoint 与证据，删库等于把正在测量的窗口一起删掉。新增只允许追加的迁移机制。详见 8.4。
+
+### 四、20.8 中已关闭的缺口
+
+`Attempt 归档字段与 CLI`、`semantic_missing 的超时阈值`、`多 Provider 与 Commit trailer`、`report 与静态 HTML` 四条已随阶段二实现关闭，在表中标注，不从表里删除——「曾经知道且选择不做」本身是需要保留的记录。
+
+## 0.2 v1.2.1 → v1.2.2
 
 阶段一实现完成后的一轮实施评审，暴露三个会产生或隐藏错误结论的问题。均已修复并补回归测试。
 
@@ -34,9 +56,9 @@
 - 18.2：可行动率的分母是**阶段一 reason 目录**，未观测到的 reason 单列，不计入通过；Hook 覆盖率的分母需按 `cwd` 前缀归属并包含试用期内已删除的 worktree；
 - 场景 5 按实际算法修正（见 18.1）。
 
-三个修复对应的黑盒验收场景 14、15、16 与 P1 约束覆盖对照表一并写入 18.1。按 0.5 收敛原则，没有验收场景的运行规则不得进入阶段一，因此这些场景属于本次修订而非后续版本。
+三个修复对应的黑盒验收场景 14、15、16 与 P1 约束覆盖对照表一并写入 18.1。按 0.6 收敛原则，没有验收场景的运行规则不得进入阶段一，因此这些场景属于本次修订而非后续版本。
 
-## 0.2 v1.2 → v1.2.1
+## 0.3 v1.2 → v1.2.1
 
 v1.2.1 不改变阶段划分、规则族或产品承诺。它记录阶段一实现过程中暴露的两处规格盲区，以及两项实现层面的取舍。
 
@@ -54,7 +76,7 @@ v1.2.1 不改变阶段划分、规则族或产品承诺。它记录阶段一实�
 | C | 9.2 `index_tree_sha` | 由 `git ls-files -s` 的完整索引条目摘要得出，而不是 `git write-tree`。后者会向对象库写入新对象，扫描类操作不应有副作用 |
 | D | 7.4 `canonical_worktree_path` | 不做大小写归一化。`realpath` 已按磁盘真实名称解析，不同写法的输入本就收敛到同一字符串；再转小写只会让显示路径与磁盘实际名称不一致 |
 
-## 0.3 v1.1 → v1.2
+## 0.4 v1.1 → v1.2
 
 v1.2 修复 v1.1 中的实施阻断问题。核心是两条：**阶段一不存在 Claim 与 Decision，因此依赖它们的能力全部移入阶段二**；**Verification 的派生必须先选出当前有效记录，再判断结果**。
 
@@ -81,7 +103,7 @@ v1.2 修复 v1.1 中的实施阻断问题。核心是两条：**阶段一不存�
 
 阶段一因此不再包含 Claim。**核心承诺仍由阶段一验收**：场景 3 中 `verify --ad-hoc -- true` 不能形成 `passing_current`，已经足以证伪“自报即通过”。Claim 相关的场景 2 在阶段二补齐。
 
-## 0.4 v1.0 → v1.1
+## 0.5 v1.0 → v1.1
 
 v1.1 不改变产品判断和核心闭环，只修补 v1.0 中会影响 `verified` 可信度与 Attention 可用性的定义缺口，并把原一周实施拆成两个阶段。
 
@@ -98,7 +120,7 @@ v1.1 不改变产品判断和核心闭环，只修补 v1.0 中会影响 `verifie
 | 9 | 增加验收场景 9，修订场景 1 / 2 / 3 / 7 | 18.1 |
 | 10 | 增加已知缺口清单，明确不进入阶段一的内容 | 20.8 |
 
-## 0.5 收敛原则
+## 0.6 收敛原则
 
 v1.1 起适用，v1.2 继续沿用：
 
@@ -110,7 +132,7 @@ v1.1 起适用，v1.2 继续沿用：
 
 # 目录
 
-0. 修订说明（v1.2.1 → v1.2.2 起，逐版倒序）  
+0. 修订说明（v1.2.2 → v1.2.3 起，逐版倒序）  
 1. 执行摘要  
 2. 背景与问题定义  
 3. 产品目标与非目标  
@@ -168,7 +190,9 @@ agentboard status
 agentboard recipe create --criterion AC-2 -- <验证命令>
 ```
 
-`verify` 执行的是用户预先登记的 Verification Recipe，而不是调用时临时传入的命令。`report` 与静态 HTML 属于阶段二，见第 6 章与第 19 章。
+`verify` 执行的是用户预先登记的 Verification Recipe，而不是调用时临时传入的命令。
+
+阶段二的语义摘要、Claim、Decision 与 `report` 已经实现，但由仓库配置默认关闭：阶段二规则的**生效**要等阶段一的 Attention Queue 在真实使用中被证明可信。见 6.6 与第 19 章。
 
 核心原则是：
 
@@ -542,7 +566,7 @@ report 与静态 HTML
 Commit trailer 注入与解析
 ```
 
-阶段二在阶段一的 Attention Queue 被证明可信之后开始。
+阶段二的**实现**不必等待阶段一试用结束，但阶段二规则的**生效**必须等待。两者由 6.7 的阶段开关分开。
 
 ## 6.4 阶段一仍然验收核心承诺
 
@@ -559,7 +583,27 @@ Claim 移入阶段二后，场景 2（“Agent 自报不会变成通过”）也
 
 见 20.8 已知缺口清单。
 
-## 6.6 辅助命令
+## 6.6 阶段开关
+
+阶段归属是仓库配置项，不是版本发布：
+
+```json
+{ "phase": 1, "semantic": { "enabled": false } }
+```
+
+默认 `phase = 1`。此时阶段二的全部 reason 不参与计算，`semantic_status` 固定 `not_requested`，Commit trailer 不参与关联推导，Queue 与试用基线完全一致。
+
+```bash
+agentboard phase --set 2 --semantic on
+```
+
+切换后 `rule_version` 变为 `2`。这不是装饰：14.5 要求能区分“输入变了”和“规则变了”，跨越阶段切换的 `attention_observations` 若共用一个 `rule_version`，生命周期与可行动率就无法解释。`metrics` 在窗口内检测到多个 `rule_version` 时必须给出警告。
+
+`phase` 同时进入 `input_state_hash`：同一份事实在两个阶段下输出不同，不计入输入就会表现为“相同输入产生了不同输出”。
+
+阶段开关可以双向切换。降回阶段一时 Hook 事件集合也随之收缩，已经写入的 Claim、Decision 与语义摘要不删除——它们是已经发生的事实，只是不再参与规则计算。
+
+## 6.7 辅助命令
 
 ```bash
 agentboard init
@@ -567,8 +611,11 @@ agentboard task create
 agentboard task revise
 agentboard task assign
 agentboard recipe create
-agentboard decide
 agentboard doctor
+agentboard phase            # 阶段开关（6.6）
+agentboard decide           # 阶段二
+agentboard summarize        # 阶段二：旁路摘要器的执行入口
+agentboard attempt archive  # 阶段二：orphaned 的显式归档
 ```
 
 它们不是日常观察闭环的核心，但用于创建意图、登记验证方式、纠正关联、记录决策和排查环境。
@@ -1281,7 +1328,23 @@ current_decision_requests =
 
 只有 current 集合参与 `decision_required / pending` 计算。仍然不采用“后续 Checkpoint 没提到就自动关闭”。
 
-## 8.4 明确不建立的字段或表
+## 8.4 schema 版本与迁移
+
+`PRAGMA user_version` 记录 schema 版本。阶段二为 v2，相对 v1 追加四个可空列：
+
+```text
+attempts.archived_at / attempts.archived_reason   orphaned 的显式归档（14.3）
+sessions.started_at                               SessionStart（16.3）
+checkpoints.semantic_source_checkpoint_id         去重时指向唯一那一份摘要（10.5）
+```
+
+迁移**只允许追加**：新增表、新增可空列。任何会改写或丢弃既有事实的迁移都不写进迁移脚本——那等于让升级动作本身成为一次不可见的数据变更，而 4.1 的“存原因，不存结论”正是为了让事实可回溯。
+
+删库重建不是可接受的升级路径：试用中的仓库里有真实的 Checkpoint 与证据，删掉它们等于把正在测量的窗口一起删掉。
+
+版本高于程序所知时直接报错，不做降级猜测。
+
+## 8.5 明确不建立的字段或表
 
 禁止将以下内容作为真源：
 
@@ -1351,7 +1414,17 @@ source_content_identity: <上一层>
 
 ### untracked_manifest_sha256
 
-对未跟踪文件的相对路径、大小和内容哈希形成排序 manifest 后计算。
+对未跟踪文件的相对路径、类型、大小和内容哈希形成排序 manifest 后计算。
+
+类型必须参与，且不能按“是不是普通文件”把其余条目丢掉：
+
+```text
+file        大小 + 文件内容哈希
+symlink     链接目标的哈希（Git 跟踪的正是链接目标，不是被指向文件的字节）
+其他类型    记录路径与类型，内容标为 unhashable
+```
+
+只处理普通文件会留下一个安静的错误结论：新增或改向一个未跟踪的符号链接不改变 Source Content Identity，已通过的 Verification 仍然是 `passing_current`。无法读出内容的类型（fifo、socket、设备）同样要留在 manifest 里——它们的出现与消失是工作区的真实变化，标为 `unhashable` 是如实记录，跳过则是假装没看见。
 
 规格约束：
 
@@ -1665,6 +1738,16 @@ semantic_status: not_requested
 
 因此不产生任何语义失败项。
 
+`semantic_status` 的完整取值：
+
+```text
+not_requested   阶段一，或阶段二未开启 semantic；facts 采集失败时同样如此
+pending         已排队，等待旁路摘要器
+succeeded       摘要已生成并通过结构校验
+failed          调用失败或输出不合格，semantic_json 为空
+deduplicated    输入未变，指向 semantic_source_checkpoint_id（10.5）
+```
+
 ### 阶段 B：语义摘要（阶段二）
 
 LLM 输出固定结构：
@@ -1689,6 +1772,8 @@ claims:
 ```
 
 `criterion` 是一个 **key**，必须按 8.3 的流程解析为 `criterion_revision_id`。解析失败时保留原始 Claim 与 `raw_criterion_key`，并产生 `checkpoint_problem / binding_unresolved`，禁止静默丢弃。
+
+解析的目标是 **Checkpoint 自己绑定的 `task_revision_id`**，不是当时的最新 revision。摘要是旁路异步执行的，期间完全可能发生一次 `task revise`；读最新版会把“基于旧规格作出的陈述”绑到一条它从未见过的验收标准上。prompt 的组装、验证结论摘要与 Claim 绑定必须用同一个 revision——混着来会让 prompt 里的验收标准和结论对不上。
 
 `status: completed` 写入 `claim_type = asserted`；撤回写入 `claim_type = retracted` 并带 `supersedes_claim_id`。系统不因“新 Checkpoint 未提及某 Claim”而自动撤回。
 
@@ -1733,11 +1818,25 @@ semantic_input_hash = sha256(
   workspace_state_hash
   + last_assistant_message
   + verification_ids
-  + previous_checkpoint_id
+  + task_revision_id
 )
 ```
 
-只有在该哈希变化、上次 semantic 失败或用户强制执行时才调用 LLM。
+`task_revision_id` 必须在内：Task 目标与全部验收标准都进 prompt，因此规格变化就是摘要输入的变化。漏掉它会让“只改了规格”的那一轮去重到基于旧规格生成的摘要。
+
+只有在该哈希变化、上次 semantic 失败或用户强制执行（`checkpoint --force`）时才调用 LLM。
+
+v1.2.2 及更早版本的公式里还有一项 `previous_checkpoint_id`。它必须去掉：该指针在每次生成 Checkpoint 后前进一格，哈希每轮必然变化，去重永远不会命中——而本节存在的理由恰恰是“Stop 可能每轮触发，不能每次无条件调用 LLM”。保留它等于写下一个自我否定的机制。
+
+命中去重时**不复制**上一份摘要内容：
+
+```yaml
+semantic_status: deduplicated
+semantic_source_checkpoint_id: cp_118
+semantic_json: null
+```
+
+复制会让两个 Checkpoint 看起来各自生成过一次摘要，读的人无法判断哪一份是真的调用了模型。所有需要读语义的规则（如 `orphaned` 的 `semantic.next`）必须沿 `semantic_source_checkpoint_id` 追到源头，否则去重会把“有下一步”误读成“没有下一步”。
 
 两个哈希的用途必须严格区分：
 
@@ -2058,8 +2157,12 @@ agentboard task revise TASK-142
 ```bash
 agentboard checkpoint
 agentboard checkpoint --provider codex --session thr_123
-agentboard checkpoint --force
+agentboard checkpoint --force     # 忽略 10.5 的去重，强制重新摘要
+agentboard checkpoint --message <最后一条消息>   # 摘要输入，由 Hook 适配器传入
+agentboard checkpoint --sync      # 同步执行摘要；仅供测试与排查，日常路径不得使用
 ```
+
+`--sync` 之外的所有路径都不等待模型：Checkpoint 只把 `semantic_status` 置为 `pending` 并留下输入，摘要由独立进程执行（16.5）。
 
 阶段一输出示例：
 
@@ -2167,7 +2270,7 @@ agentboard status --json
 
 默认仅显示 Attention 和必要上下文。
 
-## 13.9 `agentboard report`（阶段二）
+## 13.9 `agentboard report`
 
 ```bash
 agentboard report
@@ -2183,6 +2286,8 @@ agentboard-report/
 └── assets/
 ```
 
+报告目录若位于工作区内且未被 `.gitignore` 排除，会新增未跟踪文件从而改变源码身份：已通过的验证变为 `stale_source`，最近的 Checkpoint 不再覆盖当前状态。与 13.5 的产物检查同理，`report` 必须在这种情况下警告并给出处理方式（加入 `.gitignore`，或 `--output` 到工作区外）。
+
 ## 13.10 `agentboard decide`
 
 ```bash
@@ -2191,7 +2296,41 @@ agentboard decide refresh-token-replay \
   --reason "服务端安全策略要求"
 ```
 
-Decision Record 与相同 `decision_key + context_hash` 匹配后，对应 Attention 自动消失。
+```bash
+agentboard decide refresh-token-replay --withdraw
+```
+
+Decision Record 与相同 `decision_key + context_hash` 匹配后，对应 Attention 自动消失。没有待决策请求时 `decide` 必须失败：凭空写一条 `context_hash` 不可能匹配任何请求，只会让用户以为已经决定过。
+
+`--withdraw` 写入 `withdrawn_at`。它与 `supersedes_request_id` 是请求失效的**仅有**两条路径（5.11）。
+
+## 13.11 `agentboard phase`
+
+```bash
+agentboard phase                          # 显示当前阶段、rule_version 与摘要器配置
+agentboard phase --set 2 --semantic on
+```
+
+见 6.6。
+
+## 13.12 `agentboard summarize`
+
+```bash
+agentboard summarize                      # 处理当前 worktree 排队中的摘要
+agentboard summarize --checkpoint cp_118
+agentboard summarize --retry              # 对同一份输入重试上次失败的那个
+```
+
+旁路摘要器的执行入口。`--retry` 针对的是**失败的那个 Checkpoint**，不是新建一个：`semantic_failed` 的清除条件是“对相同 `semantic_input_hash` 成功重试”（14.3），换一份输入不构成清除。
+
+## 13.13 `agentboard attempt archive`
+
+```bash
+agentboard attempt archive --worktree <路径> --reason <理由>
+agentboard attempt unarchive --worktree <路径>
+```
+
+`attempt_problem / orphaned` 的“显式归档”清除条件。归档只是人工确认，不删除任何 Checkpoint、证据或历史事实；归档只影响阶段二规则的计算范围，不影响阶段一的 `missing_facts`——否则归档会变成一个隐藏事实的开关。
 
 # 14. Attention Queue 规则（五个规则族与跨族抑制）
 
@@ -2603,9 +2742,9 @@ P1  TASK-148  /project-wt/TASK-148
 - Commit 列表；
 - 当前 dirty 文件摘要。
 
-## 15.3 静态 HTML 页面（阶段二）
+## 15.3 静态 HTML 页面
 
-`report` 与静态 HTML 不影响核心状态推导是否有效，属于阶段二。
+`report` 与静态 HTML 不影响核心状态推导是否有效。正因如此它可以先于阶段二其余能力实现：它不参与任何判定，页面上每个结论都在生成时由规则现算。
 
 只需要四块：
 
@@ -2615,6 +2754,8 @@ P1  TASK-148  /project-wt/TASK-148
 4. **Git 现场**：worktree、branch、ahead/behind、dirty、last commit。
 
 不做实时刷新。重新运行 `agentboard report` 即可生成最新报告。
+
+阶段一没有 Claim 与语义层，因此第 3 块没有 Claim 列。页面必须**显式列出当前阶段缺席的内容**：空栏会被读成“没有人声称完成”，而实际含义是“这一层还没有采集”。同理，阶段二仍然没有 Session 心跳，页面不能显示“正在运行”。
 
 ## 15.4 数据快照
 
@@ -2663,6 +2804,26 @@ SessionEnd
 Stop 提供会话、cwd、turn 和最后消息等上下文时，传给 `agentboard checkpoint`。具体字段和事件名称通过 provider adapter 隔离，不进入核心数据模型。
 
 Claude 自身管理的 worktree 事件不能代表所有手工或其他工具创建的 worktree，因此即使在阶段二启用后仍需 Git 扫描。
+
+两个已实现的适配器差异很大，正好界定适配层的职责：
+
+| | Claude Code | Codex |
+|---|---|---|
+| 配置位置 | 仓库内 `.claude/settings.local.json` | 全局 `~/.codex/config.toml` |
+| 事件粒度 | 分事件（Stop / SessionEnd / SessionStart / …） | 只有一个 `notify` 程序，turn 结束时调用 |
+| payload 传递 | stdin JSON | argv JSON |
+| 会话标识 | `session_id` | `turn-id` |
+| 最后消息 | `last_assistant_message` | `last-assistant-message` |
+
+Hook 命令写的是本机可执行文件的绝对路径，因此必须装在**本机私有、不入库**的那一层（Claude Code 的 `settings.local.json`）。装进共享配置会让其他机器上的会话每次退出都报错。
+
+Codex 只允许**一个** `notify` 程序。已经配置过其他程序时**不得覆盖**——覆盖等于静默拆掉用户已有的集成。此时应打印转发脚本的写法，由用户决定。
+
+`notify` 是**顶层键**，写入位置不能是“追加到文件末尾”：TOML 的键属于它前面最近的表头，配置文件若以 `[features]` 之类结尾，追加进去的就成了 `features.notify`，Codex 读不到，而安装还会报成功。顶层键必须插在第一个表头之前；同理，判断“是否已有 notify”也只能在第一个表头之前的区域里找。
+
+会话标识用 `thread-id`，不是 `turn-id`。后者只标识一轮，用它当 Session 会让同一会话的每一轮都算成一个新 Session，`recent sessions`、Session 关联与 `Agent-Session` trailer 全部失真。
+
+安装动作必须可重复且幂等：重装前先摘掉自己写的全部条目，否则阶段间切换会残留上一阶段的事件；只删自己写的条目，别人配置的 Hook 原样保留。
 
 ## 16.5 Hook 处理要求
 
@@ -3142,6 +3303,10 @@ And   agentboard doctor 能从 hook-failures.log 报告该失败
 | 可行动率 | 见 C | 100% |
 | Queue 信任度 | 见 E | 不出现习惯性跳过 |
 
+### 跨阶段的前提：rule_version 必须一致
+
+指标只在**同一套规则**下可比。窗口内出现多个 `rule_version` 时，生命周期与可行动率跨越了一次规则变更，必须给出警告而不是照常出数——阶段切换会改变 Queue 的输出，把切换前后的观测混在一起算，得到的存活时长与可行动率都不表示任何东西。
+
 ### 阶段二指标
 
 | 指标 | 定义 |
@@ -3149,6 +3314,10 @@ And   agentboard doctor 能从 hook-failures.log 报告该失败
 | 上下文恢复时间 | 见 A |
 | next / blocker / decision 完整率 | 语义摘要中三个字段非空且可执行的比例 |
 | 手工回看对话频率 | 见 D |
+
+“完整率”里只有**非空率**能由程序算出。“可执行”无法自动判断：一句无意义的 `next` 同样非空。因此程序输出必须明确标注它报的是非空率，不能把两者混为一谈——这与 18.2 开头“不为凑满指标而编数字”是同一条原则。
+
+摘要的成败分布（`succeeded` / `failed` / `deduplicated` / `pending`）同样可测，且是判断旁路摘要器是否可用的第一手数据。
 
 ### A. 上下文恢复时间（阶段二）
 
@@ -3240,7 +3409,7 @@ v1.1 的文档修订按三轮进行，避免 Schema 先于产品承诺固化：
 第三轮：最小 Schema 与规则族
 ```
 
-## 19.2 阶段一实现顺序（5 天）
+## 19.2 阶段一实现顺序（5 天，已完成）
 
 ### 第 1 天：仓库发现与数据层
 
@@ -3293,7 +3462,7 @@ v1.1 的文档修订按三轮进行，避免 Schema 先于产品承诺固化：
 
 阶段二场景：1（semantic 部分）、2。
 
-## 19.3 阶段二实现顺序
+## 19.3 阶段二实现顺序（已完成，默认关闭）
 
 ```text
 LLM 语义摘要与 semantic_input_hash 去重
@@ -3304,6 +3473,8 @@ report / data.json / 静态 HTML
 第二个 Provider Adapter，以及 SessionStart / StopFailure / PostToolUse
 Commit trailer 注入与解析
 ```
+
+实现完成不等于生效。阶段二规则由 6.6 的开关控制，默认关闭，等阶段一试用给出结论后再打开。“实现了且有测试”与“在真实使用中被证明可信”是两件事，18.2 的指标只能回答后者。
 
 ## 19.4 测试策略
 
@@ -3317,6 +3488,9 @@ Commit trailer 注入与解析
 - P1 约束回归：产物路径校验、`input_state_hash` 覆盖面、metrics 窗口与分母口径；
 - Hook fixture 测试；
 - Claim key 绑定失败测试（阶段二）；
+- 阶段切换测试：阶段一下不得出现任何阶段二的项，`rule_version` 随阶段变化；
+- schema 迁移测试：把库退回 v1 后打开，既有 Checkpoint 一条不少；
+- 摘要器 fixture 测试：用可预期输出的外部命令，不依赖真实模型，也不在测试里发网络请求；
 - 最重要的是第 18 章的端到端行为测试。
 
 # 20. 风险、约束、已知缺口与后续决策
@@ -3377,25 +3551,27 @@ Agent 可以直接执行测试，但那只能作为命令线索或 Claim，不�
 
 按 v1.1 的收敛原则，以下内容没有对应的阶段一验收场景，明确不进入阶段一 Schema 或运行规则。列在这里是为了记录“已知道且已选择不做”，不是遗漏。
 
-| 缺口 | 现状与理由 | 触发重新评估的信号 |
-|---|---|---|
-| Recipe 退役而不替换 | 只有 `supersedes_recipe_id`，没有 `retires_recipe_id`。Criterion Revision 变化后旧 Recipe 本来就不再适用 | 出现“某检查方式作废但 criterion 不变”的真实场景 |
-| `source_scope`（局部失效范围） | 阶段一保守策略：任意源码变化都使证据过期 | README 或无关模块变化导致大量 `stale_source`，用户开始忽略该项 |
-| 运行时版本、依赖锁、环境配置指纹 | 只记录 `os` 与 `architecture`。筛选哪些环境变量、如何识别密钥是一个子系统 | 出现同源码同命令结果不一致且无法解释的情况 |
-| 主动伪造的防御边界 | 见 7.9。需要 Agent 无权访问的独立进程或密钥链 | 使用场景从个人本地扩展到需要互相担保的多人环境 |
-| 独立 Attempt ID | v1 使用 `(repo_id, canonical_worktree_path)`，见 7.4 与 20.1 | `git worktree move` 或路径复用频繁触发身份混乱 |
-| `attention_observations` 保留期与压缩 | 只在输出变化时写入，两周试用不需要保留期限 | 表增长速度超出预期 |
-| Task Spec 导出为 Git 文件 | 见 7.2 与 20.6 | 两周后确认哪些字段稳定 |
-| `semantic_missing` 的超时阈值 | 阶段二才有 `semantic_status = pending` | 进入阶段二 |
-| Claim 与 Decision Request | 依赖语义摘要，阶段一不存在。手工 `--claim` 入口未提供 | 阶段一结束后进入阶段二 |
-| `attempt_problem / orphaned` | 依赖 `semantic.next`，阶段一会把“没有语义层”误判为“没有下一步” | 进入阶段二 |
-| Attempt 归档字段与 CLI | `orphaned` 的“显式归档”清除条件所需 | 与 `orphaned` 一并进入阶段二 |
-| `attention_observations` 的输入快照 | 只存 `input_state_hash`，无法重放。Ghost 判定仍靠规则测试 | 需要事后复现某次误判 |
-| Session 存活状态 | 阶段一只有 Stop / SessionEnd，无 `SessionStart` 与心跳，只能显示 recent | 进入阶段二 |
-| 产物写在工作区内且不影响源码身份 | 需要 `source_scope` 一类的局部失效范围。阶段一的处理是登记时警告 + 漂移说明，要求用户把产物加入 `.gitignore`（9.2） | 出现无法 ignore 产物的真实场景 |
-| 执行期间“改后又恢复”的变化 | 哈希只能比较前后两点，无法覆盖整个执行期间。字段名已按可观察事实命名 | 需要抵抗并发改动或主动干扰 |
-| 多 Provider 与 Commit trailer | 阶段二 | 阶段一 Attention Queue 被证明可信 |
-| `report` 与静态 HTML | 阶段二 | 同上 |
+新增“状态”列：**已关闭**表示该缺口已随某个阶段实现补上，条目保留而不删除——“曾经知道且选择不做”本身是需要保留的记录。
+
+| 缺口 | 状态 | 现状与理由 | 触发重新评估的信号 |
+|---|---|---|---|
+| Recipe 退役而不替换 | 开放 | 只有 `supersedes_recipe_id`，没有 `retires_recipe_id`。Criterion Revision 变化后旧 Recipe 本来就不再适用 | 出现“某检查方式作废但 criterion 不变”的真实场景 |
+| `source_scope`（局部失效范围） | 开放 | 阶段一保守策略：任意源码变化都使证据过期 | README 或无关模块变化导致大量 `stale_source`，用户开始忽略该项 |
+| 运行时版本、依赖锁、环境配置指纹 | 开放 | 只记录 `os` 与 `architecture`。筛选哪些环境变量、如何识别密钥是一个子系统 | 出现同源码同命令结果不一致且无法解释的情况 |
+| 主动伪造的防御边界 | 开放 | 见 7.9。需要 Agent 无权访问的独立进程或密钥链 | 使用场景从个人本地扩展到需要互相担保的多人环境 |
+| 独立 Attempt ID | 开放 | v1 使用 `(repo_id, canonical_worktree_path)`，见 7.4 与 20.1 | `git worktree move` 或路径复用频繁触发身份混乱 |
+| `attention_observations` 保留期与压缩 | 开放 | 只在输出变化时写入，两周试用不需要保留期限 | 表增长速度超出预期 |
+| Task Spec 导出为 Git 文件 | 开放 | 见 7.2 与 20.6 | 两周后确认哪些字段稳定 |
+| `semantic_missing` 的超时阈值 | **已关闭**（阶段二） | 阈值在仓库配置里显式声明，并在 `why` 中显示实际值 | — |
+| Claim 与 Decision Request | **已关闭**（阶段二） | 由语义摘要提取；仍不提供手工 `--claim` 入口——手工写入的“陈述”没有来源，无法与 Agent 的陈述区分 | — |
+| `attempt_problem / orphaned` | **已关闭**（阶段二） | 三个合取项：超时、有未提交修改、`semantic.next` 为空。去重的 Checkpoint 需沿 `semantic_source_checkpoint_id` 追到源头 | — |
+| Attempt 归档字段与 CLI | **已关闭**（阶段二） | `agentboard attempt archive`。归档只影响阶段二规则的计算范围，不影响 `missing_facts` | — |
+| `attention_observations` 的输入快照 | 开放 | 只存 `input_state_hash`，无法重放。Ghost 判定仍靠规则测试 | 需要事后复现某次误判 |
+| Session 存活状态 | **部分关闭** | 阶段二有 `SessionStart`，能说“开始了且未收到结束”（open）；仍无心跳，不能说“此刻仍在运行” | 需要区分“进程还在”与“只是没收到结束事件” |
+| 产物写在工作区内且不影响源码身份 | 开放 | 需要 `source_scope` 一类的局部失效范围。阶段一的处理是登记时警告 + 漂移说明，要求用户把产物加入 `.gitignore`（9.2） | 出现无法 ignore 产物的真实场景 |
+| 执行期间“改后又恢复”的变化 | 开放 | 哈希只能比较前后两点，无法覆盖整个执行期间。字段名已按可观察事实命名 | 需要抵抗并发改动或主动干扰 |
+| 多 Provider 与 Commit trailer | **已关闭**（阶段二） | Claude Code 与 Codex 两个适配器；trailer 由 `prepare-commit-msg` 注入，阶段二起参与关联推导 | — |
+| `report` 与静态 HTML | **已关闭** | 不参与状态推导，因此先于阶段二其余能力实现（15.3） | — |
 
 新增条目的规则：任何在讨论中提出但指不出对应验收场景的建议，先进入本表，不进入 Schema。
 

@@ -570,9 +570,10 @@ function cmdAttemptArchive(cwd, flags, undo) {
   if (!ok) throw new Error(`没有这个 Attempt：${target}`);
   process.stdout.write(
     undo
-      ? `${target} 已取消归档，重新参与规则计算。\n`
-      : `${target} 已归档，不再参与 Attention 计算。\n` +
-          "归档只是显式的人工确认，不删除任何 Checkpoint 或证据。\n",
+      ? `${target} 已取消归档，重新参与阶段二规则计算。\n`
+      : `${target} 已归档，不再参与阶段二规则（orphaned）的计算。\n` +
+          "阶段一规则不受影响：missing_facts 等仍会照常显示——归档是人工确认，\n" +
+          "不是隐藏事实的开关。归档也不删除任何 Checkpoint 或证据。\n",
   );
   return 0;
 }

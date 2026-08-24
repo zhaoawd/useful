@@ -31,15 +31,23 @@ function untrackedManifest(worktree, budget) {
   const largest = [];
   for (const rel of paths) {
     let size = 0;
+    let kind = "file";
     try {
       const st = fs.lstatSync(path.join(worktree, rel));
-      if (!st.isFile()) continue;
-      size = st.size;
+      // 符号链接也是 Git 会跟踪的内容，只是内容是链接目标而不是文件字节。
+      // 按 isFile() 跳过会让新增或改向一个未跟踪的符号链接完全不改变源码身份，
+      // 已通过的 Verification 仍然是 passing_current——一个安静的错误结论。
+      if (st.isSymbolicLink()) kind = "symlink";
+      else if (st.isFile()) kind = "file";
+      // 其余类型（fifo、socket、设备）无法读出内容，但它们的出现与消失仍然是
+      // 工作区的变化。记下路径与类型，内容标为 unhashable，不假装没看见。
+      else kind = "unhashable";
+      size = kind === "unhashable" ? 0 : st.size;
     } catch {
       continue; // 列出后被删除：本轮跳过，下轮扫描自然收敛
     }
     totalBytes += size;
-    sized.push({ rel, size });
+    sized.push({ rel, size, kind });
     largest.push({ path: rel, bytes: size });
   }
 
@@ -60,14 +68,16 @@ function untrackedManifest(worktree, budget) {
   }
 
   const lines = [];
-  for (const { rel, size } of sized) {
+  for (const { rel, size, kind } of sized) {
     let contentHash;
     try {
-      contentHash = sha256(fs.readFileSync(path.join(worktree, rel)));
+      if (kind === "symlink") contentHash = sha256(fs.readlinkSync(path.join(worktree, rel)));
+      else if (kind === "file") contentHash = sha256(fs.readFileSync(path.join(worktree, rel)));
+      else contentHash = "unhashable";
     } catch {
       continue;
     }
-    lines.push(`${rel}\0${size}\0${contentHash}`);
+    lines.push(`${rel}\0${kind}\0${size}\0${contentHash}`);
   }
   return { status: "available", sha256: sha256(lines.join("\n")), files: sized.length };
 }

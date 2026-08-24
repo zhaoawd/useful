@@ -3,7 +3,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { pendingInputPath, pendingDir } from "./paths.js";
-import { latestRevision, criteriaOf } from "./tasks.js";
+import { criteriaOf } from "./tasks.js";
 import { deriveVerification } from "./derive.js";
 import { evaluate, loadBudget } from "./identity.js";
 import { buildPrompt, runSummarizer, applySemantic, markSemanticFailed } from "./semantic.js";
@@ -93,13 +93,15 @@ function previousSemantic(db, repoId, worktreePath, beforeCheckpointId) {
   }
 }
 
-/** 当前每条 criterion 的验证结论，作为摘要输入的一部分（10.2）。 */
-function verificationSummary(db, repoId, worktreePath, taskId) {
-  if (!taskId) return [];
-  const rev = latestRevision(db, taskId);
-  if (!rev) return [];
+/**
+ * 当前每条 criterion 的验证结论，作为摘要输入的一部分（10.2）。
+ * 与 Claim 绑定用同一个 revision——摘要要么整份基于 Checkpoint 当时的规格，
+ * 要么整份基于最新规格，混着来会让 prompt 里的验收标准和结论对不上。
+ */
+function verificationSummary(db, repoId, worktreePath, taskRevisionId) {
+  if (!taskRevisionId) return [];
   const evalResult = evaluate(repoId, worktreePath, loadBudget(repoId));
-  return criteriaOf(db, rev.revision_id).map((c) => {
+  return criteriaOf(db, taskRevisionId).map((c) => {
     const r = deriveVerification(
       db,
       repoId,
@@ -128,8 +130,10 @@ export function summarizeCheckpoint(db, repoId, checkpoint) {
   }
 
   let task = null;
-  if (checkpoint.task_id) {
-    const rev = latestRevision(db, checkpoint.task_id);
+  if (checkpoint.task_id && checkpoint.task_revision_id) {
+    const rev = db
+      .prepare("SELECT * FROM task_spec_revisions WHERE revision_id = ?")
+      .get(checkpoint.task_revision_id);
     if (rev) {
       task = {
         task_id: checkpoint.task_id,
@@ -146,7 +150,7 @@ export function summarizeCheckpoint(db, repoId, checkpoint) {
     facts,
     previous: previousSemantic(db, repoId, checkpoint.worktree_path, checkpoint.checkpoint_id),
     lastAssistantMessage: input.last_message ?? null,
-    verificationSummary: verificationSummary(db, repoId, checkpoint.worktree_path, checkpoint.task_id),
+    verificationSummary: verificationSummary(db, repoId, checkpoint.worktree_path, checkpoint.task_revision_id),
   });
 
   const result = runSummarizer(repoId, prompt);

@@ -83,7 +83,9 @@ const PROVIDERS = {
       if (text.includes("hook\", \"codex-notify") || text.includes("codex-notify")) {
         return { settingsPath, changed: false, note: "已经装好" };
       }
-      const existing = text.match(/^\s*notify\s*=.*$/m);
+      // 只看第一个表头之前的区域：`[foo]` 下面的 notify 是别的键，不构成冲突
+      const topLevel = text.split(/^\s*\[/m)[0];
+      const existing = topLevel.match(/^\s*notify\s*=.*$/m);
       if (existing) {
         return {
           settingsPath,
@@ -96,7 +98,7 @@ const PROVIDERS = {
         };
       }
       fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
-      fs.writeFileSync(settingsPath, `${text}${text.endsWith("\n") || !text ? "" : "\n"}${line}\n`);
+      fs.writeFileSync(settingsPath, insertTopLevelKey(text, line));
       return { settingsPath, changed: true };
     },
   },
@@ -127,6 +129,24 @@ const PROVIDERS = {
     },
   },
 };
+
+/**
+ * TOML 里键属于它前面最近的表头。直接追加到文件末尾，如果文件以 `[features]`
+ * 之类结尾，写进去的就是 `features.notify`——Codex 根本读不到，而安装还会报成功。
+ * 因此顶层键必须插在第一个表头之前。
+ */
+export function insertTopLevelKey(text, line) {
+  const lines = text.length ? text.split("\n") : [];
+  const firstTable = lines.findIndex((l) => /^\s*\[/.test(l));
+  if (firstTable < 0) {
+    const body = text && !text.endsWith("\n") ? `${text}\n` : text;
+    return `${body}${line}\n`;
+  }
+  // 插在表头之前，并与上文留一个空行，避免粘在上一段注释后面
+  const before = lines.slice(0, firstTable);
+  while (before.length && before[before.length - 1].trim() === "") before.pop();
+  return [...before, ...(before.length ? [""] : []), line, "", ...lines.slice(firstTable)].join("\n");
+}
 
 function resolveGitHookPath(repoRoot) {
   const commonDir = canonicalPath(gitCommonDir(repoRoot));
@@ -247,7 +267,10 @@ function readEventPayload(event, argv) {
     return {
       provider: "codex",
       cwd: d.cwd ?? null,
-      session_id: d["turn-id"] ?? d.turn_id ?? null,
+      // thread-id 是会话，turn-id 只是一轮。用 turn-id 当 session 会让同一个会话的
+      // 每一轮都算成一个新 Session：recent sessions、Session 关联与 Agent-Session
+      // trailer 全部失真。
+      session_id: d["thread-id"] ?? d.thread_id ?? d["turn-id"] ?? d.turn_id ?? null,
       last_message: d["last-assistant-message"] ?? null,
       // Codex 的 notify 只有 turn 结束这一种类型，其余类型不该触发采集
       skip: d.type ? d.type !== "agent-turn-complete" : false,

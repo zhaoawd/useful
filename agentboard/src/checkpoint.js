@@ -83,6 +83,7 @@ export function createCheckpoint(
     stateHash,
     lastMessage,
     verificationIds: facts?.verification_ids ?? [],
+    taskRevisionId: taskRevision?.revision_id ?? null,
     force,
   });
 
@@ -170,6 +171,7 @@ function planSemantic(db, repoId, worktreePath, opts) {
     workspaceStateHash: opts.stateHash,
     lastAssistantMessage: opts.lastMessage,
     verificationIds: opts.verificationIds,
+    taskRevisionId: opts.taskRevisionId,
   });
 
   if (!opts.force && previous && previous.semantic_input_hash === hash) {
